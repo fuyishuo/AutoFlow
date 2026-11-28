@@ -1,0 +1,551 @@
+"""执行引擎：把一棵节点树跑起来。
+
+要点：
+- 支持无限嵌套：if 的 then/otherwise、loop 的 body 都可以再含任意节点。
+- call 节点递归进入另一个 .flow；检测循环引用。
+- 停止是全流程级（引擎级取消），不是跳出循环。
+- 变量：引擎持有一份变量表，read 写入、set 运算、条件可读。
+- 所有 sleep 都走 _sleep()，可被停止信号打断。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+from ..model.nodes import (
+    N_ACTION,
+    N_CALL,
+    N_CHECK,
+    N_IF,
+    N_LOOP,
+    N_READ,
+    N_SET,
+    N_BREAK,
+    N_STOP,
+    N_RETURN,
+    A_CLICK,
+    A_LONGPRESS,
+    A_WAIT,
+    L_TIMES,
+    L_UNTIL,
+    FlowFile,
+    Node,
+)
+from ..model.workspace import Workspace
+from . import control
+from .capture import Frame, Grabber
+from .recognize.evaluator import Evaluator
+from .recognize.ocr import DigitReader, OcrError
+from .winenv.window import (
+    WindowError,
+    WindowHandle,
+    find_window,
+    focus_window,
+    get_frame_pos,
+    is_screen_mode,
+    resolve_window,
+)
+
+
+class StopRequested(Exception):
+    """用户点了停止。"""
+
+
+class LoopBreak(Exception):
+    """跳出循环。levels = 还要往外跳几层。"""
+
+    def __init__(self, levels: int = 1) -> None:
+        self.levels = max(1, int(levels))
+        super().__init__(f"跳出循环 x{self.levels}")
+
+
+class FlowReturn(Exception):
+    """结束当前流并返回布尔值（成功/失败）。"""
+
+    def __init__(self, ok: bool = True) -> None:
+        self.ok = bool(ok)
+        super().__init__("返回成功" if self.ok else "返回失败")
+
+
+class RunError(RuntimeError):
+    """节点执行失败（未命中 / 引用缺失 / 模板缺失等）。"""
+
+
+@dataclass
+class Event:
+    """推给界面的一条运行事件。"""
+
+    kind: str                    # node / matched / log / done / stopped / error
+    text: str = ""
+    node_id: str = ""            # 对应界面上哪一行
+    depth: int = 0               # 缩进层级，方便界面高亮
+    score: Optional[float] = None
+    frame: Optional[Frame] = None
+    rect: Optional[tuple[int, int, int, int]] = None
+
+
+Hook = Callable[[Event], None]
+
+
+@dataclass
+class _Ctx:
+    """一次执行的上下文。"""
+
+    win: Optional[WindowHandle]
+    title: str = ""
+    variables: dict[str, float] = field(default_factory=dict)
+    loop_depth: int = 0
+    call_stack: list[str] = field(default_factory=list)
+    last_hit_point: Optional[tuple[int, int]] = None
+
+
+class Engine:
+    def __init__(self, workspace: Workspace, hook: Optional[Hook] = None) -> None:
+        self.ws = workspace
+        self.hook = hook
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._grabber: Optional[Grabber] = None
+        self._eval = Evaluator(workspace.assets_dir)
+        self._ocr: Optional[DigitReader] = None
+
+    # ---------------- 生命周期 ----------------
+    def start(self, flow_path, title: str,
+              expect_size: Optional[tuple[int, int]] = None) -> None:
+        if self.is_running():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._guarded, args=(flow_path, title, expect_size), daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def is_running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    # ---------------- 事件 ----------------
+    def _emit(self, ev: Event) -> None:
+        if self.hook:
+            try:
+                self.hook(ev)
+            except Exception:
+                pass
+
+    def _log(self, text: str) -> None:
+        self._emit(Event("log", text=text))
+
+    # ---------------- 主循环 ----------------
+    def _guarded(self, flow_path, title: str, expect_size) -> None:
+        self._grabber = Grabber()
+        try:
+            # 窗口名为 None 时以屏幕左上角为原点；否则以窗口外框左上角为原点
+            win = None
+            if is_screen_mode(title):
+                self._log("坐标原点：屏幕左上角（窗口名 = None）")
+            else:
+                try:
+                    win = resolve_window(title, None)
+                    focus_window(win.hwnd)
+                    ox, oy = get_frame_pos(win.hwnd)
+                    if expect_size and win.size != tuple(expect_size):
+                        self._log(
+                            f"提示：客户区 {win.size[0]}x{win.size[1]}，"
+                            f"与设定 {expect_size[0]}x{expect_size[1]} 不同；"
+                            f"原点 = 窗口左上角 ({ox},{oy})"
+                        )
+                    else:
+                        self._log(
+                            f"窗口就绪：{win.title} 客户区 {win.size[0]}x{win.size[1]}，"
+                            f"原点 = 窗口左上角 ({ox},{oy})"
+                        )
+                except WindowError as e:
+                    self._log(f"未找到窗口（暂用屏幕左上角原点）：{e}")
+
+            flow = self.ws.read_flow(flow_path)
+            ctx = _Ctx(win=win, title=title, variables=dict(flow.vars_init))
+            ctx.call_stack.append(str(flow_path))
+
+            self._run_nodes(flow.nodes, ctx, depth=0)
+            self._emit(Event("done", text="运行结束"))
+        except StopRequested:
+            self._emit(Event("stopped", text="已停止"))
+        except FlowReturn as r:
+            self._emit(Event("done", text=f"运行结束（返回{'成功' if r.ok else '失败'}）"))
+        except LoopBreak as b:
+            self._emit(Event(
+                "log",
+                text=f"跳出循环的层数超过实际嵌套（还剩 {b.levels} 层），已跳到最外层",
+            ))
+        except (WindowError, RunError, OcrError) as e:
+            self._emit(Event("error", text=str(e)))
+        except Exception as e:  # 兜底
+            self._emit(Event("error", text=f"内部错误：{e!r}"))
+        finally:
+            if self._grabber:
+                self._grabber.close()
+                self._grabber = None
+
+    def _sleep(self, seconds: float) -> None:
+        end = time.time() + max(0.0, seconds)
+        while time.time() < end:
+            self._check()
+            time.sleep(min(0.05, max(0.0, end - time.time())))
+
+    def _check(self) -> None:
+        if self._stop.is_set():
+            raise StopRequested
+
+    def _grab(self, ctx: _Ctx) -> Frame:
+        assert self._grabber
+        origin = None
+        if not is_screen_mode(ctx.title):
+            hwnd = ctx.win.hwnd if ctx.win is not None else find_window(ctx.title)
+            if hwnd:
+                try:
+                    origin = get_frame_pos(hwnd)
+                except Exception:
+                    origin = None
+        return self._grabber.grab(origin=origin)
+
+    # ---------------- 节点执行 ----------------
+    def _run_nodes(self, nodes: list[Node], ctx: _Ctx, depth: int) -> None:
+        try:
+            self._run_nodes_inner(nodes, ctx, depth)
+        except LoopBreak as b:
+            # 层数超过实际嵌套：收敛为“跳最外层”，只警告不报错
+            if ctx.loop_depth == 0:
+                self._log(
+                    f"跳出循环的层数超过实际嵌套（还剩 {b.levels} 层），已跳到最外层"
+                )
+                return
+            raise
+
+    def _run_nodes_inner(self, nodes: list[Node], ctx: _Ctx, depth: int) -> None:
+        for node in nodes:
+            self._check()
+            if not node.enabled:
+                continue
+            self._emit(Event("node", node_id=node.id, depth=depth, text=self._label(node)))
+            try:
+                self._run_node(node, ctx, depth)
+            except (StopRequested, LoopBreak, FlowReturn):
+                raise
+            except Exception as e:
+                if node.on_fail == "skip":
+                    self._log(f"跳过（{e}）：{self._label(node)}")
+                    continue
+                if node.on_fail == "return_false":
+                    self._log(f"失败并返回失败（{e}）：{self._label(node)}")
+                    raise FlowReturn(False) from e
+                raise RunError(f"{self._label(node)} 失败：{e}") from e
+
+    def _run_node(self, node: Node, ctx: _Ctx, depth: int) -> None:
+        if node.type == N_ACTION:
+            self._do_action(node, ctx)
+        elif node.type == N_CALL:
+            self._do_call(node, ctx, depth)
+        elif node.type == N_IF:
+            self._do_if(node, ctx, depth)
+        elif node.type == N_LOOP:
+            self._do_loop(node, ctx, depth)
+        elif node.type == N_READ:
+            self._do_read(node, ctx)
+        elif node.type == N_SET:
+            self._do_set(node, ctx)
+        elif node.type == N_CHECK:
+            self._do_check(node, ctx, depth)
+        elif node.type == N_STOP:
+            raise StopRequested
+        elif node.type == N_BREAK:
+            raise LoopBreak(max(1, int(node.levels)))
+        elif node.type == N_RETURN:
+            raise FlowReturn(node.return_ok)
+        else:
+            raise RunError(f"未知节点类型 {node.type}")
+
+    def _do_action(self, node: Node, ctx: _Ctx) -> None:
+        if node.action == A_WAIT:
+            self._sleep(node.seconds)
+            return
+
+        if node.use_last_hit:
+            if ctx.last_hit_point is None:
+                raise RunError("没有可用的上次检测命中坐标")
+            dx, dy = (int(node.offset[0]), int(node.offset[1])) if len(node.offset) >= 2 else (0, 0)
+            tx, ty = ctx.last_hit_point[0] + dx, ctx.last_hit_point[1] + dy
+        else:
+            if not node.point:
+                raise RunError("没有设置点击位置")
+            tx, ty = int(node.point[0]), int(node.point[1])
+
+        frame = self._grab(ctx)
+
+        if node.action == A_CLICK:
+            control.click(frame, tx, ty, duration=node.duration)
+        elif node.action == A_LONGPRESS:
+            control.long_press(frame, tx, ty, hold=node.hold)
+        else:
+            raise RunError(f"未知动作 {node.action}")
+
+    def _do_call(self, node: Node, ctx: _Ctx, depth: int) -> None:
+        if not node.ref:
+            raise RunError("调用节点没有指定文件")
+        p = self.ws.resolve_ref(node.ref)
+        if p is None:
+            raise RunError(f"引用的文件不存在：{node.ref}")
+
+        key = str(p.resolve())
+        if key in ctx.call_stack:
+            chain = " → ".join(x.split("\\")[-1] for x in ctx.call_stack + [key])
+            raise RunError(f"检测到循环引用：{chain}")
+
+        flow = self.ws.read_flow(p)
+        # 局部变量：子流程有自己的初值，但共享全局表（简化：用前缀避免撞名）
+        for k, v in flow.vars_init.items():
+            ctx.variables.setdefault(k, v)
+
+        ctx.call_stack.append(key)
+        saved_loop_depth = ctx.loop_depth
+        ctx.loop_depth = 0
+        ok = True
+        try:
+            self._run_nodes(flow.nodes, ctx, depth + 1)
+        except FlowReturn as r:
+            ok = r.ok
+        finally:
+            ctx.loop_depth = saved_loop_depth
+            ctx.call_stack.pop()
+
+        self._log(f"调用 {node.ref} 返回{'成功' if ok else '失败'}")
+        if node.result_var:
+            ctx.variables[node.result_var] = 1.0 if ok else 0.0
+            self._log(f"{node.result_var} = {ctx.variables[node.result_var]}")
+
+        if ok:
+            if node.then:
+                self._run_nodes(node.then, ctx, depth + 1)
+        else:
+            if node.otherwise:
+                self._run_nodes(node.otherwise, ctx, depth + 1)
+            if node.fail_on_false:
+                raise RunError(f"子流返回失败：{node.ref}")
+
+    def _do_check(self, node: Node, ctx: _Ctx, depth: int) -> None:
+        """检测节点（多路分支选择）：只看不点。
+
+        每轮只截一帧，按顺序评估所有情况分支，谁先符合自身期望（出现/消失）就立刻走对应分支。
+        超时未命中时：
+          - 若「超时」分支（otherwise）非空，执行超时分支；仅当 fail_on_timeout 为 True 时再抛错。
+          - 若「超时」分支为空，按旧版行为抛 RunError 交给节点 on_fail（stop/skip/return_false）处理。
+        """
+        from ..model.nodes import CheckCase
+
+        if node.cases:
+            cases = node.cases
+        elif node.cond is not None:
+            cases = [CheckCase(name="情况1", cond=node.cond, expect=node.expect, body=node.then)]
+        else:
+            raise RunError("检测节点没有设置条件")
+
+        if not any(c.cond is not None for c in cases):
+            raise RunError("检测节点没有设置条件")
+
+        deadline = time.time() + max(0.0, node.timeout)
+        interval = max(0.02, node.interval)
+        last_res = None
+
+        while True:
+            self._check()
+            frame = self._grab(ctx)
+            for c in cases:
+                if c.cond is None:
+                    continue
+                res = self._eval.evaluate(c.cond, frame, ctx.variables)
+                last_res = res
+                self._emit(
+                    Event(
+                        "matched",
+                        node_id=node.id,
+                        depth=depth,
+                        text=f"检测[{c.name}] {'通过' if res.ok else '未通过'}",
+                        score=res.score,
+                        frame=frame,
+                        rect=res.rect,
+                    )
+                )
+                if bool(res.ok) == bool(c.expect):
+                    want = "出现" if c.expect else "消失"
+                    if res.point is not None:
+                        ctx.last_hit_point = res.point
+                        ctx.variables["_hit_x"] = float(res.point[0])
+                        ctx.variables["_hit_y"] = float(res.point[1])
+                    self._log(
+                        f"检测通过（{c.name}：{want}）"
+                        + (f" 坐标={res.point}" if res.point else "")
+                        + (f"  {res.detail}" if res.detail else "")
+                    )
+                    if c.hit_action in (A_CLICK, A_LONGPRESS):
+                        if res.point is None:
+                            raise RunError(f"检测[{c.name}] 命中但没有可用坐标，无法执行 {c.hit_action}")
+                        dx, dy = (int(c.offset[0]), int(c.offset[1])) if len(c.offset) >= 2 else (0, 0)
+                        tx, ty = res.point[0] + dx, res.point[1] + dy
+                        if c.hit_action == A_CLICK:
+                            self._log(f"命中点击 ({tx},{ty})（基准 {res.point} 偏移 ({dx:+d},{dy:+d})）")
+                            control.click(frame, tx, ty, duration=c.duration)
+                        else:
+                            self._log(f"命中长按 ({tx},{ty}) {c.hold}s（基准 {res.point} 偏移 ({dx:+d},{dy:+d})）")
+                            control.long_press(frame, tx, ty, hold=c.hold)
+                    if c.body:
+                        self._run_nodes(c.body, ctx, depth + 1)
+                    return
+
+            if time.time() >= deadline:
+                if node.otherwise:
+                    self._log(f"检测超时（{node.timeout}s），执行「超时」分支")
+                    self._run_nodes(node.otherwise, ctx, depth + 1)
+                    if node.fail_on_timeout:
+                        raise RunError(f"检测失败：{node.timeout}s 内未命中任何情况")
+                    return
+                want = "出现" if cases[0].expect else "消失"
+                self._log(f"检测超时：等了 {node.timeout}s 仍未{want}")
+                raise RunError(
+                    f"检测失败：{node.timeout}s 内未等到条件{want}"
+                    + (f"（{last_res.detail}）" if last_res and last_res.detail else "")
+                )
+
+            time.sleep(min(interval, max(0.0, deadline - time.time())))
+
+    def _do_if(self, node: Node, ctx: _Ctx, depth: int) -> None:
+        if node.cond is None:
+            raise RunError("判断节点没有设置条件")
+        frame = self._grab(ctx)
+        res = self._eval.evaluate(node.cond, frame, ctx.variables)
+        self._emit(
+            Event(
+                "matched",
+                node_id=node.id,
+                depth=depth,
+                text=f"条件 {'成立' if res.ok else '不成立'}",
+                score=res.score,
+                frame=frame,
+                rect=res.rect,
+            )
+        )
+        self._run_nodes(node.then if res.ok else node.otherwise, ctx, depth + 1)
+
+    def _do_loop(self, node: Node, ctx: _Ctx, depth: int) -> None:
+        ctx.loop_depth += 1
+        try:
+            if node.loop_mode == L_TIMES:
+                finished = self._run_times(node, ctx, depth)
+            elif node.loop_mode == L_UNTIL:
+                finished = self._run_until(node, ctx, depth)
+            else:
+                raise RunError(f"未知循环方式 {node.loop_mode}")
+
+            if finished is None:
+                return  # until 条件满足，正常结束
+            self._log(f"循环结束：{finished}")
+            if node.max_body:
+                self._log("执行「达到上限」出口")
+                self._run_nodes(node.max_body, ctx, depth + 1)
+            return
+
+        except LoopBreak as b:
+            # 每层吃掉一层；还剩就在外面继续抛
+            b.levels -= 1
+            if b.levels > 0:
+                raise
+            self._log("跳出循环")
+            if node.break_body:
+                self._log("执行「跳出后」出口")
+                self._run_nodes(node.break_body, ctx, depth + 1)
+            return
+        finally:
+            ctx.loop_depth -= 1
+
+    def _run_times(self, node: Node, ctx: _Ctx, depth: int):
+        """返回 None 表示正常结束，否则返回“跑完”的说明。"""
+        for i in range(max(0, node.times)):
+            self._check()
+            self._log(f"循环 {i + 1}/{node.times}")
+            self._run_nodes(node.body, ctx, depth + 1)
+        return f"已跑完 {node.times} 次"
+
+    def _run_until(self, node: Node, ctx: _Ctx, depth: int):
+        if node.until is None:
+            raise RunError("until 循环没有设置结束条件")
+        for i in range(max(1, node.max_loops)):
+            self._check()
+            frame = self._grab(ctx)
+            if self._eval.evaluate(node.until, frame, ctx.variables).ok:
+                self._log(f"循环结束条件已满足（{i} 次后）")
+                return None
+            self._run_nodes(node.body, ctx, depth + 1)
+        return f"达到上限 {node.max_loops} 次"
+
+    def _do_read(self, node: Node, ctx: _Ctx) -> None:
+        if not node.var:
+            raise RunError("读取节点没有设置变量名")
+        if not node.region:
+            raise RunError("读取节点没有设置区域")
+        if self._ocr is None:
+            self._ocr = DigitReader()
+
+        frame = self._grab(ctx)
+        val = self._ocr.read_digits(frame, tuple(node.region))
+        if val is None:
+            raise RunError(f"OCR 没读到数字（{node.var}）")
+        ctx.variables[node.var] = float(val)
+        self._log(f"{node.var} = {val}")
+
+    def _do_set(self, node: Node, ctx: _Ctx) -> None:
+        if not node.var:
+            raise RunError("变量节点没有设置变量名")
+        cur = ctx.variables.get(node.var, 0.0)
+        op = node.op
+        if op == "=":
+            ctx.variables[node.var] = node.value
+        elif op == "+=":
+            ctx.variables[node.var] = cur + node.value
+        elif op == "-=":
+            ctx.variables[node.var] = cur - node.value
+        else:
+            raise RunError(f"未知变量运算 {op}")
+        self._log(f"{node.var} = {ctx.variables[node.var]}")
+
+    # ---------------- 描述 ----------------
+    def _label(self, node: Node) -> str:
+        if node.type == N_ACTION:
+            if node.action == A_WAIT:
+                return f"等待 {node.seconds}s"
+            name = "点击" if node.action == A_CLICK else "长按"
+            return f"{name} {tuple(node.point)}" if node.point else f"{name}（未设位置）"
+        if node.type == N_CALL:
+            return f"调用 {node.ref or '（未指定）'}"
+        if node.type == N_IF:
+            return "如果"
+        if node.type == N_LOOP:
+            if node.loop_mode == L_TIMES:
+                return f"重复 {node.times} 次"
+            return f"循环直到条件（上限 {node.max_loops}）"
+        if node.type == N_READ:
+            return f"读 {node.var or '?'}"
+        if node.type == N_SET:
+            return f"{node.var or '?'} {node.op} {node.value}"
+        if node.type == N_STOP:
+            return "⏹ 停止流程"
+        if node.type == N_BREAK:
+            return f"⏭ 跳出循环 x{node.levels}"
+        if node.type == N_RETURN:
+            return "✅ 返回成功" if node.return_ok else "❌ 返回失败"
+        if node.type == N_CHECK:
+            want = "出现" if node.expect else "消失"
+            return f"检测 等{want}（{node.timeout}s）"
+        return node.type

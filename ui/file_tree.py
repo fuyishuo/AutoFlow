@@ -1,0 +1,544 @@
+"""左侧文件树（仿 Obsidian）。
+
+行为：
+    单击文件夹三角 → 展开折叠
+    单击 .flow 文件 → 发信号让主窗口打开标签页
+    右键文件夹     → 新建文件夹 / 新建流 / 重命名 / 删除 / 复制路径 / 在资源管理器中显示
+    右键 .flow     → 打开 / 重命名 / 创建副本 / 删除 / 复制引用路径 / 在资源管理器中显示
+    拖拽           → 在文件夹之间移动
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+)
+
+from ..model.workspace import FLOW_EXT, RefHit, Workspace, WorkspaceError
+
+ROLE_PATH = Qt.UserRole + 1
+ROLE_ISDIR = Qt.UserRole + 2
+MIME_TYPE = "application/x-ap2-flow"
+
+
+def _reveal_in_explorer(path: Path) -> None:
+    import subprocess
+
+    target = path if path.is_dir() else path.parent
+    try:
+        subprocess.Popen(["explorer", str(target)])
+    except Exception:
+        pass
+
+
+class _RefactorPreviewDialog(QDialog):
+    """移动或重命名前的引用重构预览弹窗。"""
+
+    def __init__(
+        self,
+        title: str,
+        old_rel: str,
+        new_rel: str,
+        hits: list[RefHit],
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{title} — 引用重构预览")
+        self.setMinimumSize(520, 320)
+
+        files = sorted({h.file_rel for h in hits})
+        root = QVBoxLayout(self)
+        head = QLabel(
+            f"将把「{old_rel}」更改为「{new_rel}」，\n"
+            f"会同步重构 {len(files)} 个文件中的 {len(hits)} 处引用："
+        )
+        head.setWordWrap(True)
+        root.addWidget(head)
+
+        lb = QListWidget()
+        for h in hits:
+            lb.addItem(f"{h.file_rel}   :   {h.old_ref}  →  {h.new_ref}")
+        root.addWidget(lb, 1)
+
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        b_ok = QPushButton("确认并重构")
+        b_ok.setDefault(True)
+        b_ok.clicked.connect(self.accept)
+        bar.addWidget(b_cancel)
+        bar.addWidget(b_ok)
+        root.addLayout(bar)
+
+
+class _DanglingRefsDialog(QDialog):
+    """全工作区失效引用扫描结果弹窗，双击可打开对应流。"""
+
+    def __init__(
+        self,
+        ws: Workspace,
+        bad: list[tuple[Path, str]],
+        on_open,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("检查失效引用")
+        self.setMinimumSize(520, 320)
+        self._on_open = on_open
+
+        root = QVBoxLayout(self)
+        tip = QLabel(f"共发现 {len(bad)} 处失效引用（双击条目可打开对应流修复）：")
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+
+        lb = QListWidget()
+        for fp, ref in bad:
+            it = QListWidgetItem(f"{ws.rel(fp)}   →   {ref}（文件不存在）")
+            it.setData(Qt.UserRole, fp)
+            lb.addItem(it)
+        lb.itemDoubleClicked.connect(self._open_item)
+        root.addWidget(lb, 1)
+
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        b_close = QPushButton("关闭")
+        b_close.clicked.connect(self.accept)
+        bar.addWidget(b_close)
+        root.addLayout(bar)
+
+    def _open_item(self, it: QListWidgetItem) -> None:
+        fp = it.data(Qt.UserRole)
+        if fp is not None and self._on_open is not None:
+            self._on_open(fp)
+
+
+class FileTree(QTreeWidget):
+    open_requested = Signal(Path)      # 用户要打开某个 .flow
+    workspace_changed = Signal()       # 结构变化，需要刷新
+    before_mutate = Signal()           # 移动/重命名/删除/扫描前发出，让主窗口先刷盘
+    path_moved = Signal(Path, Path)    # (old_path, new_path) 移动或重命名后通知主窗口
+    path_deleted = Signal(Path)        # 删除文件/文件夹后通知主窗口关闭孤儿标签页
+    refactor_applied = Signal(list)    # list[RefHit] 重构完成后通知主窗口记日志
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.ws: Workspace | None = None
+        self._drag_path: Path | None = None
+        self.setHeaderHidden(True)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._on_menu)
+        self.itemDoubleClicked.connect(self._on_double_click)
+        # 支持拖动文件/文件夹换目录：由 dropEvent 真正移动磁盘文件并重写引用
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setStyleSheet(
+            "QTreeWidget { font-size: 13px; }"
+            "QTreeWidget::item { height: 22px; }"
+        )
+        self.setUniformRowHeights(True)
+
+    # ---------------- 载入 ----------------
+    def set_workspace(self, ws: Workspace) -> None:
+        self.ws = ws
+        self.reload()
+
+    def reload(self) -> None:
+        if not self.ws:
+            self.clear()
+            return
+        self.blockSignals(True)
+        self.clear()
+        root_item = QTreeWidgetItem([self.ws.root.name])
+        root_item.setData(0, ROLE_PATH, str(self.ws.root))
+        root_item.setData(0, ROLE_ISDIR, True)
+        # 根目录可接收拖入，但不可被拖动
+        root_item.setFlags((root_item.flags() & ~Qt.ItemIsDragEnabled) | Qt.ItemIsDropEnabled)
+        self.addTopLevelItem(root_item)
+        self._fill(root_item, self.ws.root)
+        self.blockSignals(False)
+        # 默认全展开，文件不多时一目了然
+        self.expandAll()
+
+    def _fill(self, parent_item: QTreeWidgetItem, folder: Path) -> None:
+        assert self.ws
+        for entry in self.ws.tree(folder):
+            if entry.is_dir:
+                item = QTreeWidgetItem([f"📁 {entry.name}"])
+            else:
+                item = QTreeWidgetItem([f"📄 {entry.name_no_ext}"])
+            item.setData(0, ROLE_PATH, str(entry.path))
+            item.setData(0, ROLE_ISDIR, entry.is_dir)
+            parent_item.addChild(item)
+            if entry.is_dir:
+                self._fill(item, entry.path)
+
+    # ---------------- 交互 ----------------
+    def _on_double_click(self, item: QTreeWidgetItem, _col: int) -> None:
+        if not item or item.data(0, ROLE_ISDIR):
+            return
+        self.open_requested.emit(Path(item.data(0, ROLE_PATH)))
+
+    def _item_at(self, pos):
+        return self.itemAt(pos)
+
+    # ---------------- 鼠标拖动：同级换位 + 跨目录移动 ----------------
+    def _resolve_drop(
+        self,
+        target_item: QTreeWidgetItem | None,
+        pos_hint: QAbstractItemView.DropIndicatorPosition,
+    ) -> tuple[Path, int | None] | None:
+        """把拖拽落点解析成 (目标文件夹, 在目标文件夹内的插入索引或 None)。"""
+        if not self.ws:
+            return None
+
+        if target_item is None or pos_hint == QAbstractItemView.OnViewport:
+            return self.ws.root, len(self.ws.tree(self.ws.root))
+
+        target_path = Path(target_item.data(0, ROLE_PATH))
+        target_is_dir = bool(target_item.data(0, ROLE_ISDIR))
+        is_root = target_path.resolve() == self.ws.root.resolve()
+
+        # 拖到文件夹本体上（或根目录上） -> 移入该文件夹末尾
+        if is_root or (target_is_dir and pos_hint == QAbstractItemView.OnItem):
+            return target_path, None
+
+        # 拖到某一项的上方/下方（或文件本体上） -> 落到该项所在的同级文件夹并指定索引
+        dst_dir = target_path.parent
+        names = [e.name for e in self.ws.tree(dst_dir)]
+        if target_path.name not in names:
+            return dst_dir, None
+        idx = names.index(target_path.name)
+        if pos_hint == QAbstractItemView.AboveItem:
+            return dst_dir, idx
+        return dst_dir, idx + 1
+
+    def _can_drop(self, src: Path | None, dst_dir: Path | None) -> bool:
+        if not self.ws or src is None or dst_dir is None:
+            return False
+        src_r = src.resolve()
+        dst_r = dst_dir.resolve()
+        if src_r == self.ws.root.resolve():
+            return False
+        if src_r.is_dir() and (dst_r == src_r or src_r in dst_r.parents):
+            return False
+        return True
+
+    def startDrag(self, supportedActions) -> None:
+        it = self.currentItem()
+        if it is None or not self.ws:
+            return
+        p = Path(it.data(0, ROLE_PATH))
+        if p.resolve() == self.ws.root.resolve():
+            return
+        self._drag_path = p
+        try:
+            super().startDrag(supportedActions)
+        finally:
+            self._drag_path = None
+
+    def dragMoveEvent(self, ev) -> None:
+        if ev.source() is not self or not self.ws or self._drag_path is None:
+            ev.ignore()
+            return
+        super().dragMoveEvent(ev)
+        target_item = self.itemAt(ev.position().toPoint())
+        resolved = self._resolve_drop(target_item, self.dropIndicatorPosition())
+        if resolved is None or not self._can_drop(self._drag_path, resolved[0]):
+            ev.ignore()
+
+    def dropEvent(self, ev) -> None:
+        if ev.source() is not self or not self.ws or self._drag_path is None:
+            ev.ignore()
+            return
+        src = self._drag_path
+        target_item = self.itemAt(ev.position().toPoint())
+        resolved = self._resolve_drop(target_item, self.dropIndicatorPosition())
+        if resolved is None:
+            ev.ignore()
+            return
+
+        dst_dir, insert_idx = resolved
+        if not self._can_drop(src, dst_dir):
+            ev.ignore()
+            return
+
+        src_r = src.resolve()
+        dst_r = dst_dir.resolve()
+
+        # 情况 1：同级目录内换顺序
+        if src_r.parent == dst_r:
+            if insert_idx is None:
+                ev.ignore()
+                return
+            if not self.ws.reorder(dst_dir, src.name, insert_idx):
+                ev.ignore()
+                return
+            self.reload()
+            self.workspace_changed.emit()
+            ev.setDropAction(Qt.IgnoreAction)
+            ev.accept()
+            return
+
+        # 情况 2：跨目录移动（先刷盘 → 若影响其他文件则弹窗预览确认 → 再执行移动与重构）
+        dst_path = dst_dir / src.name
+        hits = self._confirm_refactor("移动", src, dst_path)
+        if hits is None:
+            ev.ignore()
+            return
+        try:
+            new_path = self.ws.move(src, dst_dir)
+        except WorkspaceError as e:
+            QMessageBox.warning(self, "移动失败", str(e))
+            ev.ignore()
+            return
+        if insert_idx is not None:
+            self.ws.reorder(dst_dir, new_path.name, insert_idx)
+        self.reload()
+        self.path_moved.emit(src, new_path)
+        if hits:
+            self.refactor_applied.emit(hits)
+        self.workspace_changed.emit()
+        # 防止 Qt InternalMove 在 drop 后再删除项
+        ev.setDropAction(Qt.IgnoreAction)
+        ev.accept()
+
+    def _confirm_refactor(self, title: str, src: Path, dst: Path) -> list[RefHit] | None:
+        """移动/重命名前刷盘并预览受影响的引用；有引用时弹窗确认，用户取消返回 None。"""
+        assert self.ws
+        self.before_mutate.emit()
+        hits = self.ws.preview_refactor(src, dst)
+        if not hits:
+            return []
+        dlg = _RefactorPreviewDialog(
+            title, self.ws.rel(src), self.ws.rel(dst), hits, parent=self
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        return hits
+
+    def check_dangling_refs(self) -> None:
+        """扫描全工作区失效引用并弹窗展示。"""
+        if not self.ws:
+            return
+        self.before_mutate.emit()
+        bad = self.ws.find_dangling_refs()
+        if not bad:
+            QMessageBox.information(self, "检查失效引用", "工作区内没有发现失效引用。")
+            return
+        dlg = _DanglingRefsDialog(self.ws, bad, on_open=self.open_requested.emit, parent=self)
+        dlg.exec()
+
+    # ---------------- 右键菜单 ----------------
+    def _on_menu(self, pos) -> None:
+        if not self.ws:
+            return
+        item = self._item_at(pos)
+        menu = QMenu(self)
+
+        if item is None:
+            # 空白处：根目录操作
+            a_new_flow = menu.addAction("新建流")
+            a_new_dir = menu.addAction("新建文件夹")
+            menu.addSeparator()
+            a_check_refs = menu.addAction("检查失效引用")
+            a_reveal = menu.addAction("在资源管理器中显示")
+            act = menu.exec(self.viewport().mapToGlobal(pos))
+            if act == a_new_flow:
+                self._new_flow(self.ws.root)
+            elif act == a_new_dir:
+                self._new_folder(self.ws.root)
+            elif act == a_check_refs:
+                self.check_dangling_refs()
+            elif act == a_reveal:
+                _reveal_in_explorer(self.ws.root)
+            return
+
+        p = Path(item.data(0, ROLE_PATH))
+        is_dir = bool(item.data(0, ROLE_ISDIR))
+
+        if is_dir:
+            a_new_flow = menu.addAction("新建流")
+            a_new_dir = menu.addAction("新建文件夹")
+            menu.addSeparator()
+            a_rename = menu.addAction("重命名")
+            a_copy = menu.addAction("创建副本")
+            a_del = menu.addAction("删除")
+            menu.addSeparator()
+            a_check_refs = menu.addAction("检查失效引用")
+            a_copy_path = menu.addAction("复制路径")
+            a_reveal = menu.addAction("在资源管理器中显示")
+
+            act = menu.exec(self.viewport().mapToGlobal(pos))
+            if act == a_new_flow:
+                self._new_flow(p)
+            elif act == a_new_dir:
+                self._new_folder(p)
+            elif act == a_rename:
+                self._rename(p)
+            elif act == a_copy:
+                self._duplicate(p)
+            elif act == a_del:
+                self._delete(p)
+            elif act == a_check_refs:
+                self.check_dangling_refs()
+            elif act == a_copy_path:
+                self._copy_text(str(p))
+            elif act == a_reveal:
+                _reveal_in_explorer(p)
+        else:
+            a_open = menu.addAction("打开")
+            menu.addSeparator()
+            a_rename = menu.addAction("重命名")
+            a_copy = menu.addAction("创建副本")
+            a_del = menu.addAction("删除")
+            menu.addSeparator()
+            a_copy_ref = menu.addAction("复制引用路径")
+            a_copy_path = menu.addAction("复制完整路径")
+            a_reveal = menu.addAction("在资源管理器中显示")
+
+            act = menu.exec(self.viewport().mapToGlobal(pos))
+            if act == a_open:
+                self.open_requested.emit(p)
+            elif act == a_rename:
+                self._rename(p)
+            elif act == a_copy:
+                self._duplicate(p)
+            elif act == a_del:
+                self._delete(p)
+            elif act == a_copy_ref:
+                assert self.ws
+                self._copy_text(self.ws.normalize_ref(self.ws.rel(p)))
+            elif act == a_copy_path:
+                self._copy_text(str(p))
+            elif act == a_reveal:
+                _reveal_in_explorer(p)
+
+    # ---------------- 具体操作 ----------------
+    def _new_flow(self, parent: Path) -> None:
+        assert self.ws
+        name, ok = QInputDialog.getText(self, "新建流", "流名称：")
+        if not ok or not name.strip():
+            return
+        try:
+            self.ws.new_flow(parent, name.strip())
+        except WorkspaceError as e:
+            QMessageBox.warning(self, "新建失败", str(e))
+            return
+        self.reload()
+        self.workspace_changed.emit()
+
+    def _new_folder(self, parent: Path) -> None:
+        assert self.ws
+        name, ok = QInputDialog.getText(self, "新建文件夹", "文件夹名称：")
+        if not ok or not name.strip():
+            return
+        try:
+            self.ws.new_folder(parent, name.strip())
+        except WorkspaceError as e:
+            QMessageBox.warning(self, "新建失败", str(e))
+            return
+        self.reload()
+
+    def _rename(self, p: Path) -> None:
+        assert self.ws
+        old = p.stem if p.suffix == FLOW_EXT else p.name
+        name, ok = QInputDialog.getText(self, "重命名", "新名称：", text=old)
+        if not ok or not name.strip() or name.strip() == old:
+            return
+        new_name = name.strip()
+        dst = p.parent / (new_name if p.is_dir() else f"{new_name}{FLOW_EXT}")
+        hits = self._confirm_refactor("重命名", p, dst)
+        if hits is None:
+            return
+        try:
+            new_path = self.ws.rename(p, new_name)
+        except WorkspaceError as e:
+            QMessageBox.warning(self, "重命名失败", str(e))
+            return
+        self.reload()
+        self.path_moved.emit(p, new_path)
+        if hits:
+            self.refactor_applied.emit(hits)
+        self.workspace_changed.emit()
+
+    def _duplicate(self, p: Path) -> None:
+        assert self.ws
+        try:
+            if p.is_dir():
+                target = p.parent / f"{p.name} 副本"
+                n = 1
+                while target.exists():
+                    target = p.parent / f"{p.name} 副本 {n}"
+                    n += 1
+                import shutil
+
+                shutil.copytree(p, target)
+            else:
+                base = p.parent / f"{p.stem} 副本"
+                target = base.with_suffix(FLOW_EXT)
+                n = 1
+                while target.exists():
+                    target = (p.parent / f"{p.stem} 副本 {n}").with_suffix(FLOW_EXT)
+                    n += 1
+                import shutil
+
+                shutil.copy2(p, target)
+        except Exception as e:
+            QMessageBox.warning(self, "创建副本失败", repr(e))
+            return
+        self.reload()
+
+    def _delete(self, p: Path) -> None:
+        assert self.ws
+        self.before_mutate.emit()
+        refs = self.ws.find_references(p)
+        if refs:
+            files = sorted({h.file_rel for h in refs})
+            listed = "\n".join(f"  - {f}" for f in files[:10])
+            if len(files) > 10:
+                listed += f"\n  … 等共 {len(files)} 个文件"
+            msg = (
+                f"要删除 {p.name} 吗？\n\n"
+                f"警告：以下 {len(files)} 个文件共 {len(refs)} 处引用了它，删除后这些调用将失效：\n"
+                f"{listed}\n\n此操作不可撤销。"
+            )
+            r = QMessageBox.warning(
+                self, "确认删除（存在引用）", msg,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+        else:
+            r = QMessageBox.question(self, "确认删除", f"要删除 {p.name} 吗？此操作不可撤销。")
+        if r != QMessageBox.Yes:
+            return
+        try:
+            self.ws.delete(p)
+        except Exception as e:
+            QMessageBox.warning(self, "删除失败", repr(e))
+            return
+        self.reload()
+        self.path_deleted.emit(p)
+        self.workspace_changed.emit()
+
+    def _copy_text(self, text: str) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.clipboard().setText(text)
