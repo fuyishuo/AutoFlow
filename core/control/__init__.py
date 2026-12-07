@@ -1,5 +1,5 @@
-"""control 包：鼠标操作。"""
+"""control 包：鼠标操作与 (0, 0) 紧急保护。"""
 
-from .mouse import click, long_press, swipe
+from .mouse import FailSafeException, check_failsafe, click, long_press, swipe
 
-__all__ = ["click", "long_press", "swipe"]
+__all__ = ["FailSafeException", "check_failsafe", "click", "long_press", "swipe"]

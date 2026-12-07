@@ -28,6 +28,7 @@ N_STOP = "stop"        # 主动结束整个流程
 N_CHECK = "check"      # 检测：只看不点，断言失败则按 on_fail 处理
 N_BREAK = "break"      # 跳出循环，可指定层数
 N_RETURN = "return"    # 结束当前流并返回 成功(True) / 失败(False)
+N_PRINT = "print"      # 打印信息（支持安全 f-string 插值）
 
 # ---- 动作子类型 ----
 A_CLICK = "click"
@@ -44,6 +45,7 @@ COND_LEAVES = (C_COLOR, C_TEMPLATE, C_VAR)
 # ---- 循环方式 ----
 L_TIMES = "times"      # 固定次数
 L_UNTIL = "until"      # 直到条件满足
+L_FOREACH = "foreach"  # 遍历列表/元组
 
 
 def new_id() -> str:
@@ -85,6 +87,7 @@ class CondItem:
     var: str = ""
     op: str = ">"
     value: float = 0.0
+    value_expr: str = ""  # Python 表达式（为空时回退使用旧字段 value）
 
     def to_dict(self) -> dict:
         d: dict[str, Any] = {"name": self.name, "kind": self.kind}
@@ -99,6 +102,8 @@ class CondItem:
             d["var"] = self.var
             d["op"] = self.op
             d["value"] = self.value
+            if self.value_expr:
+                d["value_expr"] = self.value_expr
         return d
 
     @staticmethod
@@ -115,7 +120,15 @@ class CondItem:
         elif it.kind == C_VAR:
             it.var = d.get("var", "")
             it.op = d.get("op", ">")
-            it.value = float(d.get("value", 0.0))
+            raw_v = d.get("value", 0.0)
+            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+                it.value = float(raw_v)
+            else:
+                it.value = 0.0
+            if "value_expr" in d:
+                it.value_expr = str(d.get("value_expr", ""))
+            elif not (isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool)):
+                it.value_expr = repr(raw_v)
         return it
 
     def is_configured(self) -> bool:
@@ -135,7 +148,8 @@ class CondItem:
         if self.kind == C_TEMPLATE:
             return f"看图片 {self.template or '(未设)'} ≥{self.threshold}"
         if self.kind == C_VAR:
-            return f"变量 {self.var or '?'} {self.op} {self.value}"
+            rhs = self.value_expr.strip() if self.value_expr.strip() else self.value
+            return f"变量 {self.var or '?'} {self.op} {rhs}"
         return self.kind
 
 
@@ -342,6 +356,7 @@ class Node:
     action: str = A_CLICK
     point: Optional[list[int]] = None      # [x,y]
     use_last_hit: bool = False             # True=点击上次检测命中的位置 + offset
+    point_expr: str = ""                   # 非空时用表达式计算坐标 (x, y)，如 pt / pts[0] / _mouse
     offset: list[int] = field(default_factory=lambda: [0, 0])
     duration: float = 0.1
     hold: float = 1.0
@@ -355,6 +370,9 @@ class Node:
     # return
     return_ok: bool = True     # True=返回成功，False=返回失败
 
+    # print
+    message: str = ""          # 打印模板（支持 {变量} / {变量:.0f} / 简单运算）
+
     # if
     cond: Optional[Condition] = None
     then: list["Node"] = field(default_factory=list)
@@ -364,8 +382,10 @@ class Node:
     loop_mode: str = L_TIMES
     times: int = 10
     until: Optional[Condition] = None
+    iterable_expr: str = ""    # foreach 模式下要遍历的列表/元组表达式
     body: list["Node"] = field(default_factory=list)
     max_loops: int = 1000      # until 模式的保险上限
+    iter_var: str = ""         # 可选：循环计数/当前元素写入自定义变量名（默认始终维护内置 _i / _n）
     # 达到上限/次数用尽后：success=当成功继续，fail=按节点失败行为处理
     # 两条出口分支：跑满次数后 / break 跳出后各走一段
     max_body: list["Node"] = field(default_factory=list)
@@ -378,6 +398,7 @@ class Node:
     region: Optional[list[int]] = None     # OCR 区域 [x,y,w,h]
     op: str = "="
     value: float = 0.0
+    value_expr: str = ""       # Python 表达式（为空时回退使用旧字段 value）
 
     # check：只看不点（支持多路情况分支 + 超时分支 otherwise）
     expect: bool = True         # 兼容单条件字段（镜像 cases[0].expect）
@@ -434,6 +455,9 @@ class Node:
             if self.use_last_hit:
                 d["use_last_hit"] = True
                 d["offset"] = [int(self.offset[0]), int(self.offset[1])] if len(self.offset) >= 2 else [0, 0]
+            elif self.point_expr:
+                d["point_expr"] = self.point_expr
+                d["offset"] = [int(self.offset[0]), int(self.offset[1])] if len(self.offset) >= 2 else [0, 0]
         elif self.type == N_CALL:
             d["ref"] = self.ref
             if self.result_var:
@@ -446,6 +470,8 @@ class Node:
                 d["otherwise"] = [n.to_dict() for n in self.otherwise]
         elif self.type == N_RETURN:
             d["return_ok"] = self.return_ok
+        elif self.type == N_PRINT:
+            d["message"] = self.message
         elif self.type == N_IF:
             d["cond"] = self.cond.to_dict() if self.cond else None
             d["then"] = [n.to_dict() for n in self.then]
@@ -456,10 +482,16 @@ class Node:
                      body=[n.to_dict() for n in self.body],
                      max_body=[n.to_dict() for n in self.max_body],
                      break_body=[n.to_dict() for n in self.break_body])
+            if self.iter_var:
+                d["iter_var"] = self.iter_var
+            if self.iterable_expr:
+                d["iterable_expr"] = self.iterable_expr
         elif self.type == N_READ:
             d.update(var=self.var, region=self.region)
         elif self.type == N_SET:
             d.update(var=self.var, op=self.op, value=self.value)
+            if self.value_expr:
+                d["value_expr"] = self.value_expr
         elif self.type == N_BREAK:
             d.update(levels=self.levels)
         elif self.type == N_CHECK:
@@ -486,6 +518,7 @@ class Node:
             n.action = d.get("action", A_CLICK)
             n.point = d.get("point")
             n.use_last_hit = bool(d.get("use_last_hit", False))
+            n.point_expr = str(d.get("point_expr", "")).strip()
             off = d.get("offset")
             n.offset = [int(off[0]), int(off[1])] if isinstance(off, list) and len(off) >= 2 else [0, 0]
             n.duration = float(d.get("duration", 0.1))
@@ -499,6 +532,8 @@ class Node:
             n.otherwise = [Node.from_dict(x) for x in d.get("otherwise", [])]
         elif n.type == N_RETURN:
             n.return_ok = bool(d.get("return_ok", True))
+        elif n.type == N_PRINT:
+            n.message = str(d.get("message", ""))
         elif n.type == N_IF:
             n.cond = Condition.from_dict(d["cond"]) if d.get("cond") else None
             n.then = [Node.from_dict(x) for x in d.get("then", [])]
@@ -507,6 +542,8 @@ class Node:
             n.loop_mode = d.get("loop_mode", L_TIMES)
             n.times = int(d.get("times", 10))
             n.max_loops = int(d.get("max_loops", 1000))
+            n.iter_var = str(d.get("iter_var", "")).strip()
+            n.iterable_expr = str(d.get("iterable_expr", "")).strip()
             n.until = Condition.from_dict(d["until"]) if d.get("until") else None
             n.body = [Node.from_dict(x) for x in d.get("body", [])]
             n.max_body = [Node.from_dict(x) for x in d.get("max_body", [])]
@@ -517,7 +554,15 @@ class Node:
         elif n.type == N_SET:
             n.var = d.get("var", "")
             n.op = d.get("op", "=")
-            n.value = float(d.get("value", 0.0))
+            raw_v = d.get("value", 0.0)
+            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+                n.value = float(raw_v)
+            else:
+                n.value = 0.0
+            if "value_expr" in d:
+                n.value_expr = str(d.get("value_expr", ""))
+            elif not (isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool)):
+                n.value_expr = repr(raw_v)
         elif n.type == N_BREAK:
             n.levels = max(1, int(d.get("levels", 1)))
         elif n.type == N_CHECK:
@@ -541,7 +586,7 @@ class FlowFile:
     name: str = "未命名"
     nodes: list[Node] = field(default_factory=list)
     # 局部变量初值
-    vars_init: dict[str, float] = field(default_factory=dict)
+    vars_init: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -555,5 +600,5 @@ class FlowFile:
         return FlowFile(
             name=d.get("name", fallback_name),
             nodes=[Node.from_dict(x) for x in d.get("nodes", [])],
-            vars_init={k: float(v) for k, v in d.get("vars_init", {}).items()},
+            vars_init=dict(d.get("vars_init", {})),
         )

@@ -9,23 +9,37 @@
 
 from __future__ import annotations
 
-import operator
+import math
+from typing import Any, Optional
 
 import cv2
 
 from ..capture import Frame
+from ..vars import build_builtin_env, compare_values, eval_expr, merge_eval_env
 from ...model.nodes import C_COLOR, C_TEMPLATE, C_VAR, CondItem, Condition
 from .checks import ColorCheck, Result, SamplePoint, TemplateCheck
 from .logic import ExprError, parse
 
-_OPS = {
-    ">": operator.gt,
-    ">=": operator.ge,
-    "<": operator.lt,
-    "<=": operator.le,
-    "==": operator.eq,
-    "!=": operator.ne,
-}
+_VAR_REL_TOL = 1e-9
+_VAR_ABS_TOL = 1e-9
+
+
+def _compare_var(val: float, op: str, target: float) -> bool:
+    """带浮点容差的变量比较，避免 0.1 + 0.2 != 0.3 类二进制误差。"""
+    close = math.isclose(val, target, rel_tol=_VAR_REL_TOL, abs_tol=_VAR_ABS_TOL)
+    if op == "==":
+        return close
+    if op == "!=":
+        return not close
+    if op == ">=":
+        return val > target or close
+    if op == "<=":
+        return val < target or close
+    if op == ">":
+        return val > target and not close
+    if op == "<":
+        return val < target and not close
+    return close
 
 
 class Evaluator:
@@ -36,18 +50,28 @@ class Evaluator:
         self._template_cache: dict[str, object] = {}
 
     # ---------- 对外 ----------
-    def evaluate(self, cond: Condition, frame: Frame, variables: dict[str, float]) -> Result:
+    def evaluate(
+        self,
+        cond: Condition,
+        frame: Frame,
+        variables: dict[str, Any],
+        globals_vars: Optional[dict[str, Any]] = None,
+        builtin_env: Optional[dict[str, Any]] = None,
+    ) -> Result:
         if cond is None or not cond.items:
             return Result(False, detail="没有条件项")
 
         table = {it.name: it for it in cond.items}
         results: dict[str, Result] = {}
+        b_env = builtin_env if builtin_env is not None else build_builtin_env(frame=frame)
 
         def lookup(name: str) -> bool:
             it = table.get(name)
             if it is None:
                 return False
-            r = self.evaluate_item(it, frame, variables)
+            r = self.evaluate_item(
+                it, frame, variables, globals_vars=globals_vars, builtin_env=b_env
+            )
             results[name] = r
             return r.ok
 
@@ -93,8 +117,14 @@ class Evaluator:
                       detail=f"[{expr_text}] -> {detail}")
 
     # ---------- 单项 ----------
-    def evaluate_item(self, it: CondItem, frame: Frame,
-                      variables: dict[str, float]) -> Result:
+    def evaluate_item(
+        self,
+        it: CondItem,
+        frame: Frame,
+        variables: dict[str, Any],
+        globals_vars: Optional[dict[str, Any]] = None,
+        builtin_env: Optional[dict[str, Any]] = None,
+    ) -> Result:
         if it.kind == C_COLOR:
             check = ColorCheck(
                 samples=[SamplePoint(x=s.x, y=s.y, rgb=s.rgb) for s in it.samples],
@@ -114,15 +144,46 @@ class Evaluator:
             return check.evaluate(frame)
 
         if it.kind == C_VAR:
-            if it.var not in variables:
-                return Result(False, detail=f"变量未定义：{it.var}")
-            val = variables[it.var]
-            fn = _OPS.get(it.op, operator.eq)
-            ok = fn(val, it.value)
+            lhs_expr = (it.var or "").strip()
+            if not lhs_expr:
+                return Result(False, detail="变量名未设置")
+            b_env = builtin_env if builtin_env is not None else build_builtin_env(frame=frame)
+            env = merge_eval_env(variables, b_env)
+            g_env = globals_vars if globals_vars is not None else {}
+
+            try:
+                left_val = eval_expr(lhs_expr, env, g_env)
+            except NameError as e:
+                missing = str(e)
+                if missing.startswith("g."):
+                    return Result(False, detail=f"全局变量未定义：{missing}")
+                return Result(False, detail=f"变量未定义：{missing}")
+            except Exception as e:
+                return Result(False, detail=f"变量表达式错误（{lhs_expr}）：{e}")
+
+            rhs_expr = (it.value_expr or "").strip()
+            if rhs_expr:
+                try:
+                    right_val = eval_expr(rhs_expr, env, g_env)
+                except NameError as e:
+                    missing = str(e)
+                    if missing.startswith("g."):
+                        return Result(False, detail=f"全局变量未定义：{missing}")
+                    return Result(False, detail=f"变量未定义：{missing}")
+                except Exception as e:
+                    return Result(False, detail=f"比较值表达式错误（{rhs_expr}）：{e}")
+            else:
+                right_val = it.value
+
+            try:
+                ok = compare_values(left_val, it.op, right_val)
+            except Exception as e:
+                return Result(False, detail=f"比较错误（{left_val!r} {it.op} {right_val!r}）：{e}")
+
             return Result(
                 ok,
                 score=1.0 if ok else 0.0,
-                detail=f"{it.var}={val} {it.op} {it.value}",
+                detail=f"{lhs_expr}={left_val!r} {it.op} {right_val!r}",
             )
 
         return Result(False, detail=f"未知项类型 {it.kind}")

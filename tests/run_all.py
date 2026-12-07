@@ -22,6 +22,7 @@ OFFSCREEN_SUITES = [
     "_anchortest.py",
     "_inserttest.py",
     "_dragtest.py",
+    "_copypastetest.py",
     "_returntest.py",
     "_looptest.py",
     "_breaktask.py",
@@ -34,6 +35,10 @@ OFFSCREEN_SUITES = [
     "_previewtest.py",
     "_checkbranchtest.py",
     "_refactortest.py",
+    "_printtest.py",
+    "_scopelooptest.py",
+    "_vartypetest.py",
+    "_layouttest.py",
 ]
 
 DESKTOP_SUITES = [

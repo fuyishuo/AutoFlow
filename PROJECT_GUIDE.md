@@ -141,6 +141,7 @@ Windows 125% 缩放下有两套坐标系。声明 Per-Monitor V2 DPI 感知后�
 | `stop` | — | 结束整个流程 |
 | `break` | `levels` | 跳出 N 层循环（不穿透子流边界，不影响调用方循环） |
 | `return` | `return_ok` (`True` / `False`) | 结束当前流并返回 **成功 / 失败**（子流正常跑完默认返回成功） |
+| `print` | `message` | **打印**：支持安全 Python f-string 插值（`{变量}` / `{变量:.0f}` / `{_hit_x}` / `{now}`），输出到独立运行标签页 |
 
 ### 节点失败行为（`on_fail`）
 

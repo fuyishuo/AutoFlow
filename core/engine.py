@@ -10,10 +10,13 @@
 
 from __future__ import annotations
 
+import copy
+import math
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from decimal import Decimal
+from typing import Any, Callable, Optional
 
 from ..model.nodes import (
     N_ACTION,
@@ -26,19 +29,23 @@ from ..model.nodes import (
     N_BREAK,
     N_STOP,
     N_RETURN,
+    N_PRINT,
     A_CLICK,
     A_LONGPRESS,
     A_WAIT,
     L_TIMES,
     L_UNTIL,
+    L_FOREACH,
     FlowFile,
     Node,
 )
 from ..model.workspace import Workspace
 from . import control
 from .capture import Frame, Grabber
+from .format_msg import format_fstring
 from .recognize.evaluator import Evaluator
 from .recognize.ocr import DigitReader, OcrError
+from .vars import BUILTIN_NAMES, build_builtin_env, eval_expr, exec_set_op, merge_eval_env
 from .winenv.window import (
     WindowError,
     WindowHandle,
@@ -90,16 +97,54 @@ class Event:
 Hook = Callable[[Event], None]
 
 
+_MISSING = object()
+
+
+def _split_var_scope(name: str) -> tuple[bool, str]:
+    """解析变量名作用域：g.<name> 返回 (True, <name>)，否则返回 (False, name)。"""
+    s = (name or "").strip()
+    if s.startswith("g.") and len(s) > 2:
+        return True, s[2:]
+    return False, s
+
+
 @dataclass
 class _Ctx:
-    """一次执行的上下文。"""
+    """一次执行的上下文（按 .flow 调用帧隔离局部状态，globals 跨流共享）。"""
 
     win: Optional[WindowHandle]
     title: str = ""
-    variables: dict[str, float] = field(default_factory=dict)
+    variables: dict[str, Any] = field(default_factory=dict)
+    globals: dict[str, Any] = field(default_factory=dict)
     loop_depth: int = 0
     call_stack: list[str] = field(default_factory=list)
     last_hit_point: Optional[tuple[int, int]] = None
+
+    def get_var(self, name: str, default: Any = 0.0) -> Any:
+        is_global, key = _split_var_scope(name)
+        table = self.globals if is_global else self.variables
+        return table.get(key, default)
+
+    def set_var(self, name: str, value: Any) -> None:
+        is_global, key = _split_var_scope(name)
+        if not key:
+            return
+        if key in BUILTIN_NAMES or (not is_global and key == "g"):
+            raise RunError(f"内置标识符 {name} 为只读，不能写入")
+        table = self.globals if is_global else self.variables
+        table[key] = value
+
+    def child_frame(self, vars_init: dict[str, Any]) -> "_Ctx":
+        """为 call 子流创建独立调用帧：局部变量、上次命中坐标、循环深度均隔离，仅共享 globals 与 call_stack。"""
+        return _Ctx(
+            win=self.win,
+            title=self.title,
+            variables=copy.deepcopy(dict(vars_init)),
+            globals=self.globals,
+            loop_depth=0,
+            call_stack=self.call_stack,
+            last_hit_point=None,
+        )
 
 
 class Engine:
@@ -175,6 +220,8 @@ class Engine:
             self._emit(Event("done", text="运行结束"))
         except StopRequested:
             self._emit(Event("stopped", text="已停止"))
+        except control.FailSafeException:
+            self._emit(Event("stopped", text="已触发 (0, 0) 紧急保护，流程已停止"))
         except FlowReturn as r:
             self._emit(Event("done", text=f"运行结束（返回{'成功' if r.ok else '失败'}）"))
         except LoopBreak as b:
@@ -200,6 +247,7 @@ class Engine:
     def _check(self) -> None:
         if self._stop.is_set():
             raise StopRequested
+        control.check_failsafe()
 
     def _grab(self, ctx: _Ctx) -> Frame:
         assert self._grabber
@@ -234,7 +282,7 @@ class Engine:
             self._emit(Event("node", node_id=node.id, depth=depth, text=self._label(node)))
             try:
                 self._run_node(node, ctx, depth)
-            except (StopRequested, LoopBreak, FlowReturn):
+            except (StopRequested, control.FailSafeException, LoopBreak, FlowReturn):
                 raise
             except Exception as e:
                 if node.on_fail == "skip":
@@ -266,25 +314,49 @@ class Engine:
             raise LoopBreak(max(1, int(node.levels)))
         elif node.type == N_RETURN:
             raise FlowReturn(node.return_ok)
+        elif node.type == N_PRINT:
+            self._do_print(node, ctx, depth)
         else:
             raise RunError(f"未知节点类型 {node.type}")
+
+    def _builtin_env(self, ctx: _Ctx, frame: Optional[Frame] = None) -> dict[str, Any]:
+        return build_builtin_env(
+            frame=frame,
+            win=ctx.win,
+            last_hit_point=ctx.last_hit_point,
+        )
 
     def _do_action(self, node: Node, ctx: _Ctx) -> None:
         if node.action == A_WAIT:
             self._sleep(node.seconds)
             return
 
+        frame = self._grab(ctx)
+
         if node.use_last_hit:
             if ctx.last_hit_point is None:
                 raise RunError("没有可用的上次检测命中坐标")
             dx, dy = (int(node.offset[0]), int(node.offset[1])) if len(node.offset) >= 2 else (0, 0)
             tx, ty = ctx.last_hit_point[0] + dx, ctx.last_hit_point[1] + dy
+        elif (node.point_expr or "").strip():
+            expr_src = node.point_expr.strip()
+            b_env = self._builtin_env(ctx, frame)
+            try:
+                pt = eval_expr(expr_src, merge_eval_env(ctx.variables, b_env), ctx.globals)
+            except Exception as e:
+                raise RunError(f"计算坐标表达式失败（{expr_src}）：{e}") from None
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                raise RunError(f"坐标表达式 {expr_src} 结果必须是长度为 2 的元组或列表 (x, y)，实际为 {pt!r}")
+            try:
+                bx, by = int(round(float(pt[0]))), int(round(float(pt[1])))
+            except Exception as e:
+                raise RunError(f"坐标表达式 {expr_src} 元素必须是数字：{e}") from None
+            dx, dy = (int(node.offset[0]), int(node.offset[1])) if len(node.offset) >= 2 else (0, 0)
+            tx, ty = bx + dx, by + dy
         else:
             if not node.point:
                 raise RunError("没有设置点击位置")
             tx, ty = int(node.point[0]), int(node.point[1])
-
-        frame = self._grab(ctx)
 
         if node.action == A_CLICK:
             control.click(frame, tx, ty, duration=node.duration)
@@ -306,26 +378,22 @@ class Engine:
             raise RunError(f"检测到循环引用：{chain}")
 
         flow = self.ws.read_flow(p)
-        # 局部变量：子流程有自己的初值，但共享全局表（简化：用前缀避免撞名）
-        for k, v in flow.vars_init.items():
-            ctx.variables.setdefault(k, v)
+        child_ctx = ctx.child_frame(flow.vars_init)
 
         ctx.call_stack.append(key)
-        saved_loop_depth = ctx.loop_depth
-        ctx.loop_depth = 0
         ok = True
         try:
-            self._run_nodes(flow.nodes, ctx, depth + 1)
+            self._run_nodes(flow.nodes, child_ctx, depth + 1)
         except FlowReturn as r:
             ok = r.ok
         finally:
-            ctx.loop_depth = saved_loop_depth
             ctx.call_stack.pop()
 
         self._log(f"调用 {node.ref} 返回{'成功' if ok else '失败'}")
         if node.result_var:
-            ctx.variables[node.result_var] = 1.0 if ok else 0.0
-            self._log(f"{node.result_var} = {ctx.variables[node.result_var]}")
+            res_val = 1.0 if ok else 0.0
+            ctx.set_var(node.result_var, res_val)
+            self._log(f"{node.result_var.strip()} = {res_val}")
 
         if ok:
             if node.then:
@@ -363,10 +431,13 @@ class Engine:
         while True:
             self._check()
             frame = self._grab(ctx)
+            b_env = self._builtin_env(ctx, frame)
             for c in cases:
                 if c.cond is None:
                     continue
-                res = self._eval.evaluate(c.cond, frame, ctx.variables)
+                res = self._eval.evaluate(
+                    c.cond, frame, ctx.variables, globals_vars=ctx.globals, builtin_env=b_env
+                )
                 last_res = res
                 self._emit(
                     Event(
@@ -425,7 +496,10 @@ class Engine:
         if node.cond is None:
             raise RunError("判断节点没有设置条件")
         frame = self._grab(ctx)
-        res = self._eval.evaluate(node.cond, frame, ctx.variables)
+        b_env = self._builtin_env(ctx, frame)
+        res = self._eval.evaluate(
+            node.cond, frame, ctx.variables, globals_vars=ctx.globals, builtin_env=b_env
+        )
         self._emit(
             Event(
                 "matched",
@@ -439,13 +513,24 @@ class Engine:
         )
         self._run_nodes(node.then if res.ok else node.otherwise, ctx, depth + 1)
 
+    def _set_loop_vars(self, ctx: _Ctx, node: Node, cur_i: int, total_n: int) -> None:
+        ctx.variables["_i"] = int(cur_i)
+        ctx.variables["_n"] = int(total_n)
+        iter_var = (node.iter_var or "").strip()
+        if iter_var:
+            ctx.set_var(iter_var, int(cur_i))
+
     def _do_loop(self, node: Node, ctx: _Ctx, depth: int) -> None:
+        prev_i = ctx.variables.get("_i", _MISSING)
+        prev_n = ctx.variables.get("_n", _MISSING)
         ctx.loop_depth += 1
         try:
             if node.loop_mode == L_TIMES:
                 finished = self._run_times(node, ctx, depth)
             elif node.loop_mode == L_UNTIL:
                 finished = self._run_until(node, ctx, depth)
+            elif node.loop_mode == L_FOREACH:
+                finished = self._run_foreach(node, ctx, depth)
             else:
                 raise RunError(f"未知循环方式 {node.loop_mode}")
 
@@ -469,29 +554,76 @@ class Engine:
             return
         finally:
             ctx.loop_depth -= 1
+            if prev_i is _MISSING:
+                ctx.variables.pop("_i", None)
+            else:
+                ctx.variables["_i"] = prev_i
+            if prev_n is _MISSING:
+                ctx.variables.pop("_n", None)
+            else:
+                ctx.variables["_n"] = prev_n
 
     def _run_times(self, node: Node, ctx: _Ctx, depth: int):
         """返回 None 表示正常结束，否则返回“跑完”的说明。"""
-        for i in range(max(0, node.times)):
+        total = max(0, node.times)
+        self._set_loop_vars(ctx, node, 0, total)
+        for i in range(total):
             self._check()
-            self._log(f"循环 {i + 1}/{node.times}")
+            cur = i + 1
+            self._set_loop_vars(ctx, node, cur, total)
+            self._log(f"循环 {cur}/{total}")
             self._run_nodes(node.body, ctx, depth + 1)
         return f"已跑完 {node.times} 次"
 
     def _run_until(self, node: Node, ctx: _Ctx, depth: int):
         if node.until is None:
             raise RunError("until 循环没有设置结束条件")
-        for i in range(max(1, node.max_loops)):
+        limit = max(1, node.max_loops)
+        self._set_loop_vars(ctx, node, 0, limit)
+        for i in range(limit):
             self._check()
             frame = self._grab(ctx)
-            if self._eval.evaluate(node.until, frame, ctx.variables).ok:
+            b_env = self._builtin_env(ctx, frame)
+            if self._eval.evaluate(
+                node.until, frame, ctx.variables, globals_vars=ctx.globals, builtin_env=b_env
+            ).ok:
                 self._log(f"循环结束条件已满足（{i} 次后）")
                 return None
+            cur = i + 1
+            self._set_loop_vars(ctx, node, cur, limit)
             self._run_nodes(node.body, ctx, depth + 1)
         return f"达到上限 {node.max_loops} 次"
 
+    def _run_foreach(self, node: Node, ctx: _Ctx, depth: int):
+        expr_src = (node.iterable_expr or "").strip()
+        if not expr_src:
+            raise RunError("遍历循环没有设置列表/元组表达式")
+        b_env = self._builtin_env(ctx)
+        try:
+            seq = eval_expr(expr_src, merge_eval_env(ctx.variables, b_env), ctx.globals)
+        except Exception as e:
+            raise RunError(f"计算遍历对象失败（{expr_src}）：{e}") from None
+        if not isinstance(seq, (list, tuple, str, range)):
+            raise RunError(f"遍历对象必须是列表或元组，实际为 {type(seq).__name__}")
+        items = list(seq)
+        total = len(items)
+        ctx.variables["_i"] = 0
+        ctx.variables["_n"] = total
+        iter_var = (node.iter_var or "").strip()
+        for i, elem in enumerate(items):
+            self._check()
+            cur = i + 1
+            ctx.variables["_i"] = cur
+            ctx.variables["_n"] = total
+            if iter_var:
+                ctx.set_var(iter_var, elem)
+            self._log(f"遍历 {cur}/{total}：{elem!r}")
+            self._run_nodes(node.body, ctx, depth + 1)
+        return f"已遍历完 {total} 项"
+
     def _do_read(self, node: Node, ctx: _Ctx) -> None:
-        if not node.var:
+        var_name = (node.var or "").strip()
+        if not var_name:
             raise RunError("读取节点没有设置变量名")
         if not node.region:
             raise RunError("读取节点没有设置区域")
@@ -501,24 +633,47 @@ class Engine:
         frame = self._grab(ctx)
         val = self._ocr.read_digits(frame, tuple(node.region))
         if val is None:
-            raise RunError(f"OCR 没读到数字（{node.var}）")
-        ctx.variables[node.var] = float(val)
-        self._log(f"{node.var} = {val}")
+            raise RunError(f"OCR 没读到数字（{var_name}）")
+        ctx.set_var(var_name, float(val))
+        self._log(f"{var_name} = {val}")
 
     def _do_set(self, node: Node, ctx: _Ctx) -> None:
-        if not node.var:
+        var_name = (node.var or "").strip()
+        if not var_name:
             raise RunError("变量节点没有设置变量名")
-        cur = ctx.variables.get(node.var, 0.0)
-        op = node.op
-        if op == "=":
-            ctx.variables[node.var] = node.value
-        elif op == "+=":
-            ctx.variables[node.var] = cur + node.value
-        elif op == "-=":
-            ctx.variables[node.var] = cur - node.value
+        b_env = self._builtin_env(ctx)
+        full_env = merge_eval_env(ctx.variables, b_env)
+        expr_src = (node.value_expr or "").strip()
+
+        if node.op == "pop" and not expr_src:
+            rhs_val: Any = None
+        elif expr_src:
+            try:
+                rhs_val = eval_expr(expr_src, full_env, ctx.globals)
+            except Exception as e:
+                raise RunError(f"计算表达式失败（{expr_src}）：{e}") from None
         else:
-            raise RunError(f"未知变量运算 {op}")
-        self._log(f"{node.var} = {ctx.variables[node.var]}")
+            rhs_val = node.value
+
+        try:
+            desc, _ = exec_set_op(
+                var_name,
+                node.op,
+                rhs_val,
+                ctx.variables,
+                ctx.globals,
+                eval_env=b_env,
+            )
+        except Exception as e:
+            raise RunError(str(e)) from None
+        self._log(desc)
+
+    def _do_print(self, node: Node, ctx: _Ctx, depth: int) -> None:
+        b_env = self._builtin_env(ctx)
+        text = format_fstring(
+            node.message, ctx.variables, globals_vars=ctx.globals, builtin_env=b_env
+        )
+        self._emit(Event("print", node_id=node.id, depth=depth, text=text))
 
     # ---------------- 描述 ----------------
     def _label(self, node: Node) -> str:
@@ -526,25 +681,37 @@ class Engine:
             if node.action == A_WAIT:
                 return f"等待 {node.seconds}s"
             name = "点击" if node.action == A_CLICK else "长按"
+            if node.use_last_hit:
+                return f"{name} 上次命中"
+            if (node.point_expr or "").strip():
+                return f"{name} {node.point_expr.strip()}"
             return f"{name} {tuple(node.point)}" if node.point else f"{name}（未设位置）"
         if node.type == N_CALL:
             return f"调用 {node.ref or '（未指定）'}"
         if node.type == N_IF:
             return "如果"
         if node.type == N_LOOP:
+            iv = f" [{node.iter_var}]" if node.iter_var else ""
             if node.loop_mode == L_TIMES:
-                return f"重复 {node.times} 次"
-            return f"循环直到条件（上限 {node.max_loops}）"
+                return f"重复 {node.times} 次{iv}"
+            if node.loop_mode == L_FOREACH:
+                return f"遍历 {node.iterable_expr or '?'}{iv}"
+            return f"循环直到条件（上限 {node.max_loops}）{iv}"
         if node.type == N_READ:
             return f"读 {node.var or '?'}"
         if node.type == N_SET:
-            return f"{node.var or '?'} {node.op} {node.value}"
+            rhs = node.value_expr.strip() if (node.value_expr or "").strip() else node.value
+            if node.op == "pop" and not (node.value_expr or "").strip():
+                return f"{node.var or '?'}.pop()"
+            return f"{node.var or '?'} {node.op} {rhs}"
         if node.type == N_STOP:
             return "⏹ 停止流程"
         if node.type == N_BREAK:
             return f"⏭ 跳出循环 x{node.levels}"
         if node.type == N_RETURN:
             return "✅ 返回成功" if node.return_ok else "❌ 返回失败"
+        if node.type == N_PRINT:
+            return f"💬 打印 {node.message or '（空）'}"
         if node.type == N_CHECK:
             want = "出现" if node.expect else "消失"
             return f"检测 等{want}（{node.timeout}s）"

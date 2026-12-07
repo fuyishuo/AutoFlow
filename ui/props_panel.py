@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+import re
+from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QPixmap
@@ -22,15 +23,24 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QMenu,
     QPushButton,
     QHBoxLayout,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from ..core.vars import (
+    BUILTIN_VARS,
+    CMP_OPS,
+    SET_OPS,
+    collect_flow_vars,
+    collect_workspace_globals,
+)
 from ..model.nodes import (
     A_CLICK,
     A_LONGPRESS,
@@ -38,6 +48,7 @@ from ..model.nodes import (
     C_COLOR,
     C_TEMPLATE,
     C_VAR,
+    L_FOREACH,
     L_TIMES,
     L_UNTIL,
     N_ACTION,
@@ -50,6 +61,7 @@ from ..model.nodes import (
     N_BREAK,
     N_RETURN,
     N_CHECK,
+    N_PRINT,
     CondItem,
     Condition,
     Node,
@@ -109,12 +121,195 @@ class _ClickableImageLabel(QLabel):
         super().mousePressEvent(ev)
 
 
+_SIMPLE_VAR_RE = re.compile(r"^(?:g\.)?[A-Za-z_]\w*$")
+
+
+class _VarPickerRow(QWidget):
+    """可自由输入的编辑框 + 右侧「▾」可选变量/类型模板下拉菜单。"""
+
+    committed = Signal(str)
+
+    def __init__(
+        self,
+        panel: "PropsPanel",
+        initial: str = "",
+        *,
+        mode: str = "expr",
+        placeholder: str = "",
+        strip: bool = True,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._panel = panel
+        self._mode = mode  # "write" | "lvalue" | "expr" | "fstring"
+        self._strip = strip
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(3)
+
+        self.edit = QLineEdit(initial)
+        if placeholder:
+            self.edit.setPlaceholderText(placeholder)
+        self.edit.editingFinished.connect(self._on_edit_finished)
+
+        self.btn = QToolButton()
+        self.btn.setText("▾")
+        self.btn.setFixedWidth(24)
+        self.btn.setToolTip("查看并选用可选变量（当前流变量 / 全局变量 / 内置变量 / 列表元组语法）")
+        self.btn.clicked.connect(self._popup_menu)
+
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(self.btn, 0)
+
+    def _on_edit_finished(self) -> None:
+        txt = self.edit.text().strip() if self._strip else self.edit.text()
+        self.committed.emit(txt)
+
+    def _apply_choice(self, token: str) -> None:
+        if self._mode == "fstring":
+            insertion = f"{{{token}}}"
+            if self.edit.hasSelectedText():
+                self.edit.insert(insertion)
+            else:
+                cur = self.edit.text()
+                pos = self.edit.cursorPosition()
+                new_txt = cur[:pos] + insertion + cur[pos:]
+                self.edit.setText(new_txt)
+                self.edit.setCursorPosition(pos + len(insertion))
+        elif self._mode in ("write", "lvalue"):
+            self.edit.setText(token)
+            if token == "g.":
+                self.edit.setFocus()
+                self.edit.setCursorPosition(len(token))
+                return
+        else:
+            # expr 模式：若有选区则替换选区；若当前是空/默认0/纯单一变量名则整体替换；否则插在光标处
+            if self.edit.hasSelectedText():
+                self.edit.insert(token)
+            else:
+                cur = self.edit.text().strip()
+                if not cur or cur in ("0", "0.0") or _SIMPLE_VAR_RE.match(cur):
+                    self.edit.setText(token)
+                else:
+                    raw = self.edit.text()
+                    pos = self.edit.cursorPosition()
+                    new_txt = raw[:pos] + token + raw[pos:]
+                    self.edit.setText(new_txt)
+                    self.edit.setCursorPosition(pos + len(token))
+
+        self.edit.setFocus()
+        txt = self.edit.text().strip() if self._strip else self.edit.text()
+        self.committed.emit(txt)
+
+    def build_menu(self) -> QMenu:
+        menu = QMenu(self)
+        local_vars, global_vars = self._panel.available_user_vars()
+
+        # 1) 当前流局部变量
+        sec_local = menu.addAction("── 当前流变量 ──")
+        sec_local.setEnabled(False)
+        if local_vars:
+            for v in local_vars:
+                act = menu.addAction(f"{v}")
+                act.setData(v)
+                act.triggered.connect(lambda _=False, tok=v: self._apply_choice(tok))
+        else:
+            empty_l = menu.addAction("  （当前流暂无自定义变量）")
+            empty_l.setEnabled(False)
+
+        # 2) 跨流全局变量 g.*
+        menu.addSeparator()
+        sec_global = menu.addAction("── 跨流全局变量 (g.*) ──")
+        sec_global.setEnabled(False)
+        for gv in global_vars:
+            act = menu.addAction(f"{gv}")
+            act.setData(gv)
+            act.triggered.connect(lambda _=False, tok=gv: self._apply_choice(tok))
+        if self._mode in ("write", "lvalue"):
+            act_new_g = menu.addAction("＋ 新建全局变量 (填入 g.)")
+            act_new_g.setData("g.")
+            act_new_g.triggered.connect(lambda _=False: self._apply_choice("g."))
+        elif not global_vars:
+            empty_g = menu.addAction("  （工作区暂无 g.* 全局变量）")
+            empty_g.setEnabled(False)
+
+        # 3) 内置只读变量 / 存取元素模板
+        if self._mode in ("expr", "fstring"):
+            menu.addSeparator()
+            sec_coord = menu.addAction("── 内置变量（坐标与窗口） ──")
+            sec_coord.setEnabled(False)
+            for b in BUILTIN_VARS:
+                if b.group in ("coord", "window"):
+                    act = menu.addAction(f"{b.name}    — {b.desc}")
+                    act.setData(b.name)
+                    act.triggered.connect(lambda _=False, tok=b.name: self._apply_choice(tok))
+
+            menu.addSeparator()
+            sec_loop = menu.addAction("── 内置变量（循环与时间） ──")
+            sec_loop.setEnabled(False)
+            for b in BUILTIN_VARS:
+                if b.group in ("loop", "time"):
+                    act = menu.addAction(f"{b.name}    — {b.desc}")
+                    act.setData(b.name)
+                    act.triggered.connect(lambda _=False, tok=b.name: self._apply_choice(tok))
+
+            menu.addSeparator()
+            sub_py = menu.addMenu("Python 列表 / 元组 / 取元素写法")
+            sample_var = local_vars[0] if local_vars else "pts"
+            py_templates = (
+                ("[]", "[]    — 空列表"),
+                ("[1, 2, 3]", "[1, 2, 3]    — 列表示例"),
+                ("(100, 200)", "(100, 200)    — 元组坐标示例"),
+                ("'文本'", "'文本'    — 字符串字面量"),
+                ("True", "True    — 布尔真"),
+                ("False", "False    — 布尔假"),
+                ("None", "None    — 空值"),
+                (f"{sample_var}[0]", f"{sample_var}[0]    — 取第 1 个元素（下标从 0 开始）"),
+                (f"{sample_var}[-1]", f"{sample_var}[-1]    — 取最后 1 个元素"),
+                (f"{sample_var}[_i - 1]", f"{sample_var}[_i - 1]    — 按循环轮次取元素"),
+                (f"len({sample_var})", f"len({sample_var})    — 列表/元组长度"),
+            )
+            for tok, label in py_templates:
+                act = sub_py.addAction(label)
+                act.setData(tok)
+                act.triggered.connect(lambda _=False, t=tok: self._apply_choice(t))
+        else:
+            if self._mode == "lvalue":
+                menu.addSeparator()
+                sec_lv = menu.addAction("── 存元素 / 解包赋值写法 ──")
+                sec_lv.setEnabled(False)
+                sample_var = local_vars[0] if local_vars else "pts"
+                lv_templates = (
+                    (f"{sample_var}[0]", f"{sample_var}[0]    — 修改列表第 1 个元素"),
+                    (f"{sample_var}[_i - 1]", f"{sample_var}[_i - 1]    — 按循环轮次修改元素"),
+                    ("x, y", "x, y    — 解包赋值（如右侧填 _mouse）"),
+                )
+                for tok, label in lv_templates:
+                    act = menu.addAction(label)
+                    act.setData(tok)
+                    act.triggered.connect(lambda _=False, t=tok: self._apply_choice(t))
+
+            menu.addSeparator()
+            ro_sub = menu.addMenu("内置变量（只读，不可写入）")
+            for b in BUILTIN_VARS:
+                ro_act = ro_sub.addAction(f"{b.name}    — {b.desc}（只读）")
+                ro_act.setEnabled(False)
+
+        return menu
+
+    def _popup_menu(self) -> None:
+        menu = self.build_menu()
+        menu.exec(self.btn.mapToGlobal(self.btn.rect().bottomLeft()))
+
+
 class PropsPanel(QWidget):
     changed = Signal()
     item_selected = Signal()            # 切换条件项列表选中行（供画面区刷新标注）
     pick_point_requested = Signal(Node)
     pick_rect_requested = Signal(Node)
-    pick_rect_for = Signal(Node, str)   # (节点, 项名)
+    pick_rect_for = Signal(Node, str)     # (节点, 项名) 框选生成模板/颜色
+    pick_search_for = Signal(Node, str)   # (节点, 项名) 仅框选模板搜索范围
     browse_ref_requested = Signal(Node)
 
     THUMB_MAX_W = 240
@@ -125,6 +320,9 @@ class PropsPanel(QWidget):
         self._node: Optional[Node] = None
         self._active_cond = None
         self._ws = None
+        self._flow_provider: Optional[Callable[[], tuple[object, tuple[object, ...]]]] = None
+        self._cond_list_widget: Optional[QListWidget] = None
+        self._cond_items_ref: Optional[list[CondItem]] = None
         self._note_edit: Optional[QLineEdit] = None
         self._case_note_edit: Optional[QLineEdit] = None
         self.last_coalesce_key: Optional[str] = None
@@ -149,6 +347,24 @@ class PropsPanel(QWidget):
         self._ws = ws
         if self._node is not None:
             self._rebuild()
+
+    def set_flow_provider(self, provider: Callable[[], tuple[object, tuple[object, ...]]]) -> None:
+        """注入获取 (当前打开 FlowFile, 所有已打开标签页 FlowFile 元组) 的回调，供变量选择器实时扫描。"""
+        self._flow_provider = provider
+
+    def available_user_vars(self) -> tuple[list[str], list[str]]:
+        """返回 (当前流局部变量列表, 工作区及打开流中的 g.* 全局变量列表)。"""
+        cur_flow = None
+        extra_flows: tuple[object, ...] = ()
+        if self._flow_provider is not None:
+            try:
+                cur_flow, extra_flows = self._flow_provider()
+            except Exception:
+                cur_flow, extra_flows = None, ()
+        local_vars, cur_globals = collect_flow_vars(cur_flow) if cur_flow is not None else ([], [])
+        ws_globals = collect_workspace_globals(self._ws, extra_flows=extra_flows)
+        all_globals = sorted(set(cur_globals) | set(ws_globals))
+        return local_vars, all_globals
 
     def _resolve_asset(self, name: str) -> Optional[Path]:
         if not name or self._ws is None:
@@ -178,6 +394,7 @@ class PropsPanel(QWidget):
             N_BREAK: "跳出循环",
             N_RETURN: "返回结果",
             N_CHECK: "检测",
+            N_PRINT: "打印",
         }.get(n.type, n.type)
 
     def sync_note(self, n: Optional[Node]) -> None:
@@ -199,6 +416,8 @@ class PropsPanel(QWidget):
     def _rebuild(self) -> None:
         self._note_edit = None
         self._case_note_edit = None
+        self._cond_list_widget = None
+        self._cond_items_ref = None
         # 若当前焦点在即将被销毁的子控件上，先把焦点留在面板容器上，防止 Qt 把焦点转移到节点树第一行
         fw = self.focusWidget()
         if fw is not None and self._body.isAncestorOf(fw):
@@ -238,13 +457,22 @@ class PropsPanel(QWidget):
         form.addRow("", chk)
 
         cb_fail = QComboBox()
+        cb_fail.addItem("失败则返回失败（子流）", "return_false")
         cb_fail.addItem("失败则停止", "stop")
         cb_fail.addItem("失败则跳过", "skip")
-        cb_fail.addItem("失败则返回失败（子流）", "return_false")
         cb_fail.setCurrentIndex(max(0, cb_fail.findData(n.on_fail)))
-        cb_fail.currentIndexChanged.connect(
-            lambda _=0: self._set("on_fail", cb_fail.currentData())
-        )
+
+        def _on_fail_changed(_=0):
+            val = cb_fail.currentData()
+            need_rebuild = False
+            if n.type == N_CALL and val == "return_false" and not n.fail_on_false:
+                n.fail_on_false = True
+                need_rebuild = True
+            self._set("on_fail", val)
+            if need_rebuild:
+                self._rebuild()
+
+        cb_fail.currentIndexChanged.connect(_on_fail_changed)
         form.addRow("失败行为", cb_fail)
 
         ed_note = QLineEdit(n.note)
@@ -271,6 +499,8 @@ class PropsPanel(QWidget):
             self._build_break(n, form)
         elif n.type == N_RETURN:
             self._build_return(n, form)
+        elif n.type == N_PRINT:
+            self._build_print(n, form)
         elif n.type == N_STOP:
             form.addRow("", QLabel("执行到这里时，整个流程停止（等你接手）"))
 
@@ -300,14 +530,39 @@ class PropsPanel(QWidget):
         form.addRow("动作", cb)
 
         if n.action in (A_CLICK, A_LONGPRESS):
-            chk_hit = QCheckBox("使用上次检测命中的位置")
-            chk_hit.setChecked(n.use_last_hit)
-            chk_hit.stateChanged.connect(
-                lambda _=0: (self._set("use_last_hit", chk_hit.isChecked()), self._rebuild())
-            )
-            form.addRow("", chk_hit)
-
+            # 位置来源：固定坐标 / 上次检测命中 / 变量或表达式坐标
+            pos_mode = getattr(n, "_ap2_pos_mode", "")
             if n.use_last_hit:
+                pos_mode = "last_hit"
+            elif (n.point_expr or "").strip():
+                pos_mode = "expr"
+            elif pos_mode not in ("point", "last_hit", "expr"):
+                pos_mode = "point"
+
+            cb_pos = QComboBox()
+            cb_pos.addItem("固定坐标（画面点选）", "point")
+            cb_pos.addItem("上次检测命中的位置", "last_hit")
+            cb_pos.addItem("变量 / 表达式坐标 (x, y)", "expr")
+            cb_pos.setCurrentIndex(max(0, cb_pos.findData(pos_mode)))
+
+            def _on_pos_mode(_=0):
+                m = cb_pos.currentData()
+                n._ap2_pos_mode = m
+                if m == "last_hit":
+                    n.use_last_hit = True
+                    n.point_expr = ""
+                elif m == "expr":
+                    n.use_last_hit = False
+                else:
+                    n.use_last_hit = False
+                    n.point_expr = ""
+                self._emit_changed()
+                self._rebuild()
+
+            cb_pos.currentIndexChanged.connect(_on_pos_mode)
+            form.addRow("位置来源", cb_pos)
+
+            if pos_mode == "last_hit":
                 off_row = QHBoxLayout()
                 dx, dy = (int(n.offset[0]), int(n.offset[1])) if len(n.offset) >= 2 else (0, 0)
                 sp_x = QSpinBox()
@@ -324,6 +579,35 @@ class PropsPanel(QWidget):
 
                 sp_x.valueChanged.connect(_upd_action_off)
                 sp_y.valueChanged.connect(_upd_action_off)
+                off_row.addWidget(sp_x)
+                off_row.addWidget(sp_y)
+                form.addRow("偏移量", off_row)
+            elif pos_mode == "expr":
+                vp_pt = _VarPickerRow(
+                    self,
+                    n.point_expr,
+                    mode="expr",
+                    placeholder="如 pt、pts[_i - 1]、_mouse、(x, y)",
+                )
+                vp_pt.committed.connect(lambda txt: self._set("point_expr", txt))
+                form.addRow("坐标表达式", vp_pt)
+
+                off_row = QHBoxLayout()
+                dx, dy = (int(n.offset[0]), int(n.offset[1])) if len(n.offset) >= 2 else (0, 0)
+                sp_x = QSpinBox()
+                sp_x.setRange(-5000, 5000)
+                sp_x.setValue(dx)
+                sp_x.setPrefix("X ")
+                sp_y = QSpinBox()
+                sp_y.setRange(-5000, 5000)
+                sp_y.setValue(dy)
+                sp_y.setPrefix("Y ")
+
+                def _upd_expr_off(_=0):
+                    self._set("offset", [sp_x.value(), sp_y.value()])
+
+                sp_x.valueChanged.connect(_upd_expr_off)
+                sp_y.valueChanged.connect(_upd_expr_off)
                 off_row.addWidget(sp_x)
                 off_row.addWidget(sp_y)
                 form.addRow("偏移量", off_row)
@@ -362,10 +646,14 @@ class PropsPanel(QWidget):
         b.clicked.connect(lambda: self.browse_ref_requested.emit(n))
         form.addRow("", b)
 
-        ed_var = QLineEdit(n.result_var)
-        ed_var.setPlaceholderText("可选，如 ok（成功=1，失败=0）")
-        ed_var.editingFinished.connect(lambda: self._set("result_var", ed_var.text().strip()))
-        form.addRow("结果写入变量", ed_var)
+        vp_var = _VarPickerRow(
+            self,
+            n.result_var,
+            mode="write",
+            placeholder="可选，如 ok（当前流局部）或 g.ok（全局）",
+        )
+        vp_var.committed.connect(lambda txt: self._set("result_var", txt))
+        form.addRow("结果写入变量", vp_var)
 
         chk_fail = QCheckBox("子流返回失败时，也触发本节点失败行为")
         chk_fail.setChecked(n.fail_on_false)
@@ -404,10 +692,11 @@ class PropsPanel(QWidget):
 
         # ---- 项列表 ----
         lb = QListWidget()
-        lb.setMinimumHeight(80)
-        lb.setMaximumHeight(140)
+        lb.setFixedHeight(min(96, max(44, len(cond.items) * 24 + 8)))
         for it in cond.items:
             lb.addItem(f"{it.name}   {it.summary()}")
+        self._cond_list_widget = lb
+        self._cond_items_ref = cond.items
         cur = self._cur_item_name(n)
         names = [it.name for it in cond.items]
         if cur in names:
@@ -502,13 +791,21 @@ class PropsPanel(QWidget):
         elif it.kind == C_TEMPLATE:
             self._build_template_preview(it, form)
             cb_scope = QComboBox()
+            cb_scope.setObjectName("template_scope_combo")
             cb_scope.addItem("全屏搜索", "full")
-            cb_scope.addItem("框选附近", "near")
+            cb_scope.addItem("指定区域", "near")
             cb_scope.setCurrentIndex(1 if it.search else 0)
             cb_scope.currentIndexChanged.connect(
                 lambda _=0, i=it, b=cb_scope: self._set_template_scope(n, i, b.currentData())
             )
             form.addRow("搜索范围", cb_scope)
+
+            if it.search:
+                b_search = QPushButton("在画面上框选搜索范围")
+                b_search.setObjectName("btn_pick_search")
+                b_search.clicked.connect(lambda _=0, i=it: self.pick_search_for.emit(n, i.name))
+                form.addRow("", b_search)
+
             sp = QDoubleSpinBox()
             sp.setRange(0.1, 1.0)
             sp.setSingleStep(0.05)
@@ -520,25 +817,44 @@ class PropsPanel(QWidget):
             form.addRow("", b)
 
         elif it.kind == C_VAR:
-            ed = QLineEdit(it.var)
-            ed.setPlaceholderText("变量名")
-            ed.editingFinished.connect(lambda i=it, e=ed: self._set_item(n, i, "var", e.text()))
-            form.addRow("变量", ed)
+            vp_lhs = _VarPickerRow(
+                self,
+                it.var,
+                mode="expr",
+                placeholder="变量或表达式，如 hp、_mouse[0]、pts[0]、len(pts)",
+            )
+            vp_lhs.committed.connect(lambda txt, i=it: self._set_item(n, i, "var", txt))
+            form.addRow("变量", vp_lhs)
 
             cb2 = QComboBox()
-            for op in (">", ">=", "<", "<=", "==", "!="):
-                cb2.addItem(op, op)
+            for op_val, op_label in CMP_OPS:
+                cb2.addItem(op_label, op_val)
             cb2.setCurrentIndex(max(0, cb2.findData(it.op)))
             cb2.currentIndexChanged.connect(
                 lambda _=0, i=it, b=cb2: self._set_item(n, i, "op", b.currentData())
             )
             form.addRow("比较", cb2)
 
-            sp = QDoubleSpinBox()
-            sp.setRange(-1e9, 1e9)
-            sp.setValue(it.value)
-            sp.valueChanged.connect(lambda v, i=it: self._set_item(n, i, "value", v))
-            form.addRow("值", sp)
+            init_rhs = it.value_expr if it.value_expr.strip() else str(it.value)
+            vp_rhs = _VarPickerRow(
+                self,
+                init_rhs,
+                mode="expr",
+                placeholder="数字 / 字符串 / 列表 / 元组 / 变量，如 0、(100,200)、[1,2]、g.limit",
+            )
+
+            def _on_cond_rhs(txt: str, item_obj: CondItem = it) -> None:
+                item_obj.value_expr = txt
+                try:
+                    item_obj.value = float(txt)
+                except ValueError:
+                    if not txt:
+                        item_obj.value = 0.0
+                self._sync_cond_item_summary(item_obj)
+                self._emit_changed(f"item:{n.id}:{item_obj.name}:value")
+
+            vp_rhs.committed.connect(_on_cond_rhs)
+            form.addRow("值", vp_rhs)
 
         # ---- 点选坐标（动作节点用，这里给个提示项无关）----
         # 保留兼容：旧调用方可能还在用 _set_cond
@@ -625,6 +941,14 @@ class PropsPanel(QWidget):
         self._emit_changed()
         self._rebuild()
 
+    def _sync_cond_item_summary(self, it: CondItem) -> None:
+        if self._cond_list_widget is None or self._cond_items_ref is None:
+            return
+        for idx, cur_it in enumerate(self._cond_items_ref):
+            if cur_it is it and idx < self._cond_list_widget.count():
+                self._cond_list_widget.item(idx).setText(f"{it.name}   {it.summary()}")
+                break
+
     def _set_item(self, n: Node, it: CondItem, attr: str, value, rebuild: bool = False) -> None:
         setattr(it, attr, value)
         if rebuild and attr == "kind":
@@ -633,7 +957,9 @@ class PropsPanel(QWidget):
             it.template = ""
             it.search = None
             it.var = ""
-        ck = f"item:{n.id}:{it.name}:{attr}" if attr in ("tol", "threshold", "value") else None
+            it.value_expr = ""
+        self._sync_cond_item_summary(it)
+        ck = f"item:{n.id}:{it.name}:{attr}" if attr in ("tol", "threshold", "value", "search") else None
         self._emit_changed(ck)
         if rebuild:
             self._rebuild()
@@ -703,8 +1029,11 @@ class PropsPanel(QWidget):
                 it.search = None
         else:
             saved = getattr(it, "_saved_search", None)
-            if saved is not None:
+            if saved is not None and len(saved) >= 4:
                 it.search = list(saved)
+            elif it.search is None:
+                it.search = [0, 0, 200, 200]
+                it._saved_search = list(it.search)
         self._emit_changed()
         self._rebuild()
 
@@ -743,8 +1072,7 @@ class PropsPanel(QWidget):
         # ---- 情况分支列表 ----
         lb_cases = QListWidget()
         lb_cases.setObjectName("check_cases_list")
-        lb_cases.setMinimumHeight(72)
-        lb_cases.setMaximumHeight(130)
+        lb_cases.setFixedHeight(min(96, max(48, len(cases) * 24 + 8)))
         for c in cases:
             want = "出现" if c.expect else "消失"
             lb_cases.addItem(f"{c.name}  (等{want}，{len(c.body)} 步)")
@@ -882,6 +1210,7 @@ class PropsPanel(QWidget):
         cb = QComboBox()
         cb.addItem("重复固定次数", L_TIMES)
         cb.addItem("循环直到条件", L_UNTIL)
+        cb.addItem("遍历列表/元组 (foreach)", L_FOREACH)
         cb.setCurrentIndex(max(0, cb.findData(n.loop_mode)))
 
         def on_mode(_=0):
@@ -899,6 +1228,16 @@ class PropsPanel(QWidget):
             sp.valueChanged.connect(lambda v: self._set("times", v))
             form.addRow("次数", sp)
             form.addRow("", QLabel("跑完这些次数即正常结束"))
+        elif n.loop_mode == L_FOREACH:
+            vp_seq = _VarPickerRow(
+                self,
+                n.iterable_expr,
+                mode="expr",
+                placeholder="列表或元组，如 pts、[(100,200), (300,400)]、g.items、range(5)",
+            )
+            vp_seq.committed.connect(lambda txt: self._set("iterable_expr", txt))
+            form.addRow("遍历对象", vp_seq)
+            form.addRow("", QLabel("逐项遍历列表/元组，每轮把当前元素写入下方「循环变量名」，同时更新 _i / _n"))
         else:
             sp = QSpinBox()
             sp.setRange(1, 100000)
@@ -915,6 +1254,24 @@ class PropsPanel(QWidget):
             self._build_cond_editor_for(n, n.until, sv, "until")
             form.addRow("", sub)
 
+        iv_placeholder = (
+            "接收当前元素的变量名，如 pt（留空仅维护 {_i}/{_n}）"
+            if n.loop_mode == L_FOREACH
+            else "可选，如 round（留空默认维护 {_i}/{_n}）"
+        )
+        vp_iv = _VarPickerRow(
+            self,
+            n.iter_var,
+            mode="write",
+            placeholder=iv_placeholder,
+        )
+        vp_iv.edit.setObjectName("loop_iter_var_edit")
+        vp_iv.edit.setToolTip(
+            "固定次数/条件模式下写入当前第几次（从 1 开始）；遍历模式下写入当前元素。\n"
+            "内置 {_i}（当前第几次）和 {_n}（总次数/上限/长度）始终自动生成。"
+        )
+        vp_iv.committed.connect(lambda txt: self._set("iter_var", txt))
+        form.addRow("循环变量名", vp_iv)
 
         form.addRow("循环体", QLabel(f"{len(n.body)} 个节点"))
         form.addRow("达到上限出口", QLabel(f"{len(n.max_body)} 个节点"))
@@ -949,11 +1306,36 @@ class PropsPanel(QWidget):
             "在顶层流中执行时，结束整个流程。"
         ))
 
+    def _build_print(self, n: Node, form: QFormLayout) -> None:
+        """打印节点：支持安全 f-string 模板，输出到独立运行标签页。"""
+        vp_msg = _VarPickerRow(
+            self,
+            n.message,
+            mode="fstring",
+            placeholder="如：第 {_i}/{_n} 次，鼠标={_mouse}，首项={pts[0]}",
+            strip=False,
+        )
+        vp_msg.committed.connect(lambda txt: self._set("message", txt))
+        form.addRow("打印内容", vp_msg)
+        tip = QLabel(
+            "支持 Python f-string 风格插值（点右侧 ▾ 可直接插入变量）：\n"
+            "• {变量}（局部）/ {g.变量}（全局）/ {pts[0]}（下标取元素）/ {len(pts)}\n"
+            "• 坐标与窗口：{_mouse} {_mouse_x} {_mouse_y} {_screen_mouse} {_hit} {_win_size}\n"
+            "• 循环与时间：{_i} {_n} {now} {_ts}；{{ }} 表示字面大括号"
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#666; font-size:11px;")
+        form.addRow("", tip)
+
     def _build_read(self, n: Node, form: QFormLayout) -> None:
-        ed = QLineEdit(n.var)
-        ed.setPlaceholderText("变量名，如 gems")
-        ed.editingFinished.connect(lambda: self._set("var", ed.text()))
-        form.addRow("变量名", ed)
+        vp = _VarPickerRow(
+            self,
+            n.var,
+            mode="write",
+            placeholder="变量名，如 gems（局部）或 g.gems（全局）",
+        )
+        vp.committed.connect(lambda txt: self._set("var", txt))
+        form.addRow("变量名", vp)
 
         form.addRow("区域", QLabel(str(tuple(n.region)) if n.region else "未设置"))
         b = QPushButton("在画面上框选数字区域")
@@ -961,23 +1343,70 @@ class PropsPanel(QWidget):
         form.addRow("", b)
 
     def _build_set(self, n: Node, form: QFormLayout) -> None:
-        ed = QLineEdit(n.var)
-        ed.setPlaceholderText("变量名")
-        ed.editingFinished.connect(lambda: self._set("var", ed.text()))
-        form.addRow("变量名", ed)
+        vp_var = _VarPickerRow(
+            self,
+            n.var,
+            mode="lvalue",
+            placeholder="如 count、pts、pts[0]（存元素）、x, y（解包）、g.total",
+        )
+        vp_var.committed.connect(lambda txt: self._set("var", txt))
+        form.addRow("变量 / 目标", vp_var)
 
         cb = QComboBox()
-        for op in ("=", "+=", "-="):
-            cb.addItem(op, op)
+        for op_val, op_label in SET_OPS:
+            cb.addItem(op_label, op_val)
         cb.setCurrentIndex(max(0, cb.findData(n.op)))
-        cb.currentIndexChanged.connect(lambda _=0: self._set("op", cb.currentData()))
+
+        if n.op == "pop" and not n.value_expr.strip():
+            init_rhs = ""
+        else:
+            init_rhs = n.value_expr if n.value_expr.strip() else str(n.value)
+
+        def _rhs_placeholder(op_code: str) -> str:
+            if op_code == "pop":
+                return "留空默认弹出末尾 (-1)，也可填索引如 0"
+            if op_code == "append":
+                return "要追加进列表的元素，如 _mouse、(100, 200)、'ok'"
+            if op_code == "remove":
+                return "要从列表移除的值，如 (100, 200)、'ok'"
+            return "Python 表达式，如 1、[10, 20]、(100, 200)、_mouse、pts[0]"
+
+        vp_rhs = _VarPickerRow(
+            self,
+            init_rhs,
+            mode="expr",
+            placeholder=_rhs_placeholder(n.op),
+        )
+
+        def _on_op_changed(_=0) -> None:
+            new_op = cb.currentData()
+            self._set("op", new_op)
+            vp_rhs.edit.setPlaceholderText(_rhs_placeholder(new_op))
+
+        cb.currentIndexChanged.connect(_on_op_changed)
         form.addRow("运算", cb)
 
-        sp = QDoubleSpinBox()
-        sp.setRange(-1e9, 1e9)
-        sp.setValue(n.value)
-        sp.valueChanged.connect(lambda v: self._set("value", v))
-        form.addRow("数值", sp)
+        def _on_set_rhs(txt: str) -> None:
+            n.value_expr = txt
+            try:
+                n.value = float(txt)
+            except ValueError:
+                if not txt:
+                    n.value = 0.0
+            self._emit_changed("value")
+
+        vp_rhs.committed.connect(_on_set_rhs)
+        form.addRow("值 / 表达式", vp_rhs)
+
+        tip = QLabel(
+            "支持数字、字符串 'abc'、布尔 True/False、列表 [1, 2]、元组 (100, 200)：\n"
+            "• 存元素：目标填 pts[0]，运算选 =，值填 (300, 400)\n"
+            "• 追加元素：目标填 pts，运算选 append，值填 _mouse（未定义自动建 []）\n"
+            "• 取元素 / 解包：目标填 x, y，运算选 =，值填 _mouse 或 pts[0]"
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#666; font-size:11px;")
+        form.addRow("", tip)
 
     _COALESCE_ATTRS = frozenset(
         {"duration", "hold", "seconds", "timeout", "interval", "times", "max_loops", "levels", "value"}

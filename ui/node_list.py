@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -34,6 +37,7 @@ from ..model.nodes import (
     N_BREAK,
     N_RETURN,
     N_CHECK,
+    N_PRINT,
     A_CLICK,
     A_LONGPRESS,
     A_WAIT,
@@ -41,6 +45,10 @@ from ..model.nodes import (
     Node,
     new_id,
 )
+from ..model.workspace import FLOW_EXT
+from .file_tree import MIME_TYPE as MIME_FLOW_PATH
+
+CLIPBOARD_MAGIC = "autoproject.node.v1"
 
 ROLE_NODE = Qt.UserRole + 1
 ROLE_LIST = Qt.UserRole + 2   # 该节点所属的 Node 列表的身份标记
@@ -158,10 +166,12 @@ class _NodeRowWidget(QWidget):
 class NodeList(QTreeWidget):
     changed = Signal()                 # 结构或数据变化
     selection_changed = Signal(object)  # 选中的 Node，或 None
+    flow_dropped = Signal(str, object, int)  # (flow_path_str, target_list, insert_index)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.flow: Optional[FlowFile] = None
+        self.flow_path: Optional[Path] = None
         self._anchors: dict[int, list[Node]] = {}   # id(item) -> 该分支的真实列表
         self._check_cases: dict[int, tuple[Node, int]] = {}  # id(item) -> (check_node, case_idx)
         self._drag_node: Optional[Node] = None      # 正在拖动的节点
@@ -178,11 +188,11 @@ class NodeList(QTreeWidget):
             "QTreeWidget::item { height: 24px; padding-left: 2px; }"
         )
         self.setUniformRowHeights(True)
-        # 支持鼠标拖动节点换位与跨层级移动（由 dropEvent 直接改模型并刷新）
+        # 支持鼠标拖动节点换位与跨层级移动，并支持从左侧文件树拖入 .flow 生成引用节点
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.setDropIndicatorShown(True)
-        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
         self.setDefaultDropAction(Qt.MoveAction)
 
     # ---------------- 绑定 ----------------
@@ -349,11 +359,13 @@ class NodeList(QTreeWidget):
         if n.type == N_ACTION:
             if n.action == A_WAIT:
                 return f"⏱ 等待 {n.seconds}s"
+            dx, dy = (int(n.offset[0]), int(n.offset[1])) if len(n.offset) >= 2 else (0, 0)
+            off = f" ({dx:+d},{dy:+d})" if (dx or dy) else ""
+            prefix = "👆 点击" if n.action == A_CLICK else "✊ 长按"
             if n.use_last_hit:
-                dx, dy = (int(n.offset[0]), int(n.offset[1])) if len(n.offset) >= 2 else (0, 0)
-                off = f" ({dx:+d},{dy:+d})" if (dx or dy) else ""
-                prefix = "👆 点击" if n.action == A_CLICK else "✊ 长按"
                 return f"{prefix} 上次命中{off}"
+            if (n.point_expr or "").strip():
+                return f"{prefix} {n.point_expr.strip()}{off}"
             if n.action == A_CLICK:
                 return f"👆 点击 {tuple(n.point)}" if n.point else "👆 点击（未设位置）"
             if n.action == A_LONGPRESS:
@@ -368,23 +380,34 @@ class NodeList(QTreeWidget):
         if n.type == N_IF:
             return f"❓ 如果（then {len(n.then)} / else {len(n.otherwise)}）"
         if n.type == N_LOOP:
-            from ..model.nodes import L_TIMES
+            from ..model.nodes import L_FOREACH, L_TIMES
 
+            iv = f" [{n.iter_var}]" if n.iter_var else ""
             if n.loop_mode == L_TIMES:
-                return (f"🔁 重复 {n.times} 次（{len(n.body)}）"
+                return (f"🔁 重复 {n.times} 次{iv}（{len(n.body)}）"
                         f"  上限出口 {len(n.max_body)} / 跳出出口 {len(n.break_body)}")
-            return (f"🔁 循环直到条件（上限 {n.max_loops}，{len(n.body)}）"
+            if n.loop_mode == L_FOREACH:
+                return (f"🔁 遍历 {n.iterable_expr or '?'}{iv}（{len(n.body)}）"
+                        f"  完成出口 {len(n.max_body)} / 跳出出口 {len(n.break_body)}")
+            return (f"🔁 循环直到条件{iv}（上限 {n.max_loops}，{len(n.body)}）"
                     f"  上限出口 {len(n.max_body)} / 跳出出口 {len(n.break_body)}")
         if n.type == N_READ:
             return f"📝 读 {n.var or '?'}"
         if n.type == N_SET:
-            return f"🧮 {n.var or '?'} {n.op} {n.value}"
+            rhs = n.value_expr.strip() if (n.value_expr or "").strip() else n.value
+            if n.op == "pop" and not (n.value_expr or "").strip():
+                return f"🧮 {n.var or '?'}.pop()"
+            if n.op in ("append", "pop", "remove"):
+                return f"🧮 {n.var or '?'}.{n.op}({rhs})"
+            return f"🧮 {n.var or '?'} {n.op} {rhs}"
         if n.type == N_STOP:
             return "⏹ 停止流程"
         if n.type == N_BREAK:
             return f"⏭ 跳出循环 x{n.levels}"
         if n.type == N_RETURN:
             return "✅ 返回成功" if n.return_ok else "❌ 返回失败"
+        if n.type == N_PRINT:
+            return f"💬 打印 {n.message}" if n.message else "💬 打印（空）"
         if n.type == N_CHECK:
             if len(n.cases) > 1:
                 return f"🔍 检测（{len(n.cases)} 个情况，{n.timeout}s）"
@@ -511,19 +534,20 @@ class NodeList(QTreeWidget):
 
     def insert_templates(self) -> dict[str, Node]:
         return {
-            "click": Node(type=N_ACTION, action=A_CLICK),
-            "longpress": Node(type=N_ACTION, action=A_LONGPRESS),
-            "wait": Node(type=N_ACTION, action=A_WAIT),
-            "if": Node(type=N_IF),
-            "check": Node(type=N_CHECK),
-            "loop": Node(type=N_LOOP),
-            "call": Node(type=N_CALL),
-            "read": Node(type=N_READ),
-            "set": Node(type=N_SET),
-            "stop": Node(type=N_STOP),
-            "break": Node(type=N_BREAK),
-            "return_ok": Node(type=N_RETURN, return_ok=True),
-            "return_fail": Node(type=N_RETURN, return_ok=False),
+            "click": Node(type=N_ACTION, action=A_CLICK, on_fail="return_false"),
+            "longpress": Node(type=N_ACTION, action=A_LONGPRESS, on_fail="return_false"),
+            "wait": Node(type=N_ACTION, action=A_WAIT, on_fail="return_false"),
+            "if": Node(type=N_IF, on_fail="return_false"),
+            "check": Node(type=N_CHECK, on_fail="return_false"),
+            "loop": Node(type=N_LOOP, on_fail="return_false"),
+            "call": Node(type=N_CALL, on_fail="return_false", fail_on_false=True),
+            "read": Node(type=N_READ, on_fail="return_false"),
+            "set": Node(type=N_SET, on_fail="return_false"),
+            "print": Node(type=N_PRINT, on_fail="return_false"),
+            "stop": Node(type=N_STOP, on_fail="return_false"),
+            "break": Node(type=N_BREAK, on_fail="return_false"),
+            "return_ok": Node(type=N_RETURN, return_ok=True, on_fail="return_false"),
+            "return_fail": Node(type=N_RETURN, return_ok=False, on_fail="return_false"),
         }
 
     def _delete(self, n: Node) -> None:
@@ -551,6 +575,104 @@ class NodeList(QTreeWidget):
         for sub in (n.then, n.otherwise, n.body, n.max_body, n.break_body):
             for c in sub:
                 self._reid(c)
+        for cc in n.cases:
+            for c in cc.body:
+                self._reid(c)
+
+    # ---------------- 复制 / 剪切 / 粘贴 ----------------
+    def copy_node(self, n: Optional[Node]) -> bool:
+        """把指定节点（含全部子节点）序列化写入系统剪贴板。"""
+        if n is None:
+            return False
+        payload = {"_magic": CLIPBOARD_MAGIC, "node": n.to_dict()}
+        QApplication.clipboard().setText(json.dumps(payload, ensure_ascii=False))
+        return True
+
+    def copy_selected(self) -> bool:
+        return self.copy_node(self.selected_node())
+
+    def cut_node(self, n: Optional[Node]) -> bool:
+        """复制指定节点到系统剪贴板并从当前流删除。"""
+        if n is None or not self.copy_node(n):
+            return False
+        self._delete(n)
+        return True
+
+    def cut_selected(self) -> bool:
+        return self.cut_node(self.selected_node())
+
+    def _clipboard_node(self) -> Optional[Node]:
+        """从系统剪贴板解析节点并重新生成全树 id；无效返回 None。"""
+        text = QApplication.clipboard().text()
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(data, dict) or data.get("_magic") != CLIPBOARD_MAGIC:
+            return None
+        raw_node = data.get("node")
+        if not isinstance(raw_node, dict):
+            return None
+        try:
+            node = Node.from_dict(raw_node)
+        except Exception:
+            return None
+        self._reid(node)
+        return node
+
+    def can_paste(self) -> bool:
+        return self.flow is not None and self._clipboard_node() is not None
+
+    def _resolve_paste_target(self) -> Optional[tuple[list[Node], int]]:
+        """解析 Ctrl+V 粘贴目标：(目标列表, 插入索引)。"""
+        if not self.flow:
+            return None
+        cur = self.currentItem()
+        if cur is not None:
+            if cur.data(0, ROLE_ANCHOR) is not None:
+                lst = self._anchors.get(id(cur))
+                if lst is not None:
+                    return lst, len(lst)
+            nd = cur.data(0, ROLE_NODE)
+            if isinstance(nd, Node):
+                lst = self._owner(nd)
+                idx = next((i for i, x in enumerate(lst) if x.id == nd.id), len(lst) - 1)
+                return lst, idx + 1
+        return self.flow.nodes, len(self.flow.nodes)
+
+    def paste_node_at(self, target_list: list[Node], index: int) -> Optional[Node]:
+        """从系统剪贴板粘贴节点到指定列表与位置，并自动选中。"""
+        if not self.flow:
+            return None
+        node = self._clipboard_node()
+        if node is None:
+            return None
+        self.insert_node_at(node, target_list, index)
+        return node
+
+    def paste_node(self) -> Optional[Node]:
+        """按当前选中项粘贴节点。"""
+        target = self._resolve_paste_target()
+        if target is None:
+            return None
+        return self.paste_node_at(target[0], target[1])
+
+    def keyPressEvent(self, ev) -> None:
+        if ev.matches(QKeySequence.Copy):
+            if self.copy_selected():
+                ev.accept()
+                return
+        elif ev.matches(QKeySequence.Cut):
+            if self.cut_selected():
+                ev.accept()
+                return
+        elif ev.matches(QKeySequence.Paste):
+            if self.paste_node() is not None:
+                ev.accept()
+                return
+        super().keyPressEvent(ev)
 
     def _wrap(self, n: Node, wrapper: Node) -> None:
         lst = self._owner(n)
@@ -733,9 +855,60 @@ class NodeList(QTreeWidget):
             self._drag_node = None
             self._drag_case = None
 
+    def insert_node_at(self, node: Node, target_list: list[Node], index: int) -> None:
+        """在指定列表的指定位置插入节点、刷新列表并选中它。"""
+        idx = max(0, min(index, len(target_list)))
+        target_list.insert(idx, node)
+        self.reload()
+        self.select_node(node.id)
+        self.changed.emit()
+
+    @staticmethod
+    def _extract_flow_mime(ev) -> Optional[str]:
+        mime = ev.mimeData()
+        if mime is None or not mime.hasFormat(MIME_FLOW_PATH):
+            return None
+        raw = bytes(mime.data(MIME_FLOW_PATH)).decode("utf-8", errors="ignore").strip()
+        return raw or None
+
+    def can_accept_flow(self, path_str: Optional[str]) -> bool:
+        if not path_str or not self.flow:
+            return False
+        if not path_str.lower().endswith(FLOW_EXT):
+            return False
+        if self.flow_path is not None:
+            try:
+                if Path(path_str).resolve() == self.flow_path.resolve():
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def dragEnterEvent(self, ev) -> None:
+        if ev.source() is self:
+            super().dragEnterEvent(ev)
+            return
+        flow_path = self._extract_flow_mime(ev)
+        if self.can_accept_flow(flow_path):
+            ev.setDropAction(Qt.CopyAction)
+            ev.accept()
+            return
+        ev.ignore()
+
     def dragMoveEvent(self, ev) -> None:
         if ev.source() is not self:
-            ev.ignore()
+            flow_path = self._extract_flow_mime(ev)
+            if not self.can_accept_flow(flow_path):
+                ev.ignore()
+                return
+            super().dragMoveEvent(ev)
+            target_item = self.itemAt(ev.position().toPoint())
+            resolved = self._resolve_drop(target_item, self.dropIndicatorPosition())
+            if resolved is None:
+                ev.ignore()
+            else:
+                ev.setDropAction(Qt.CopyAction)
+                ev.accept()
             return
         if self._drag_case is not None:
             super().dragMoveEvent(ev)
@@ -755,11 +928,27 @@ class NodeList(QTreeWidget):
             ev.ignore()
 
     def dropEvent(self, ev) -> None:
-        if ev.source() is not self or not self.flow:
+        if not self.flow:
             ev.ignore()
             return
         target_item = self.itemAt(ev.position().toPoint())
         pos_hint = self.dropIndicatorPosition()
+
+        if ev.source() is not self:
+            flow_path = self._extract_flow_mime(ev)
+            if not self.can_accept_flow(flow_path):
+                ev.ignore()
+                return
+            resolved = self._resolve_drop(target_item, pos_hint)
+            if resolved is None:
+                ev.ignore()
+                return
+            target_list, idx = resolved
+            ev.setDropAction(Qt.CopyAction)
+            ev.accept()
+            assert flow_path is not None
+            self.flow_dropped.emit(flow_path, target_list, idx)
+            return
 
         if self._drag_case is not None:
             chk_node, old_idx = self._drag_case
@@ -806,6 +995,7 @@ class NodeList(QTreeWidget):
             sub.addSeparator(): None,
             sub.addAction("📝 读数字到变量"): tmpl["read"],
             sub.addAction("🧮 变量运算"): tmpl["set"],
+            sub.addAction("💬 打印"): tmpl["print"],
             sub.addAction("⏹ 停止流程"): tmpl["stop"],
             sub.addAction("⏭ 跳出循环"): tmpl["break"],
             sub.addAction("✅ 返回成功"): tmpl["return_ok"],
@@ -866,8 +1056,14 @@ class NodeList(QTreeWidget):
             if len(chk_nd.cases) > 1:
                 a_del_case = menu.addAction("删除该情况")
 
-        a_dup = a_del = a_up = a_down = a_wrap_if = a_wrap_loop = None
+        a_copy = a_cut = a_paste = a_dup = a_del = a_up = a_down = a_wrap_if = a_wrap_loop = None
+        can_paste = self.can_paste()
         if n is not None:
+            menu.addSeparator()
+            a_copy = menu.addAction("复制\tCtrl+C")
+            a_cut = menu.addAction("剪切\tCtrl+X")
+            a_paste = menu.addAction("粘贴\tCtrl+V")
+            a_paste.setEnabled(can_paste)
             menu.addSeparator()
             a_dup = menu.addAction("创建副本")
             a_del = menu.addAction("删除")
@@ -879,6 +1075,10 @@ class NodeList(QTreeWidget):
                 a_wrap_if = menu.addAction("包进「如果」")
             if n.type != N_LOOP:
                 a_wrap_loop = menu.addAction("包进「循环」")
+        else:
+            menu.addSeparator()
+            a_paste = menu.addAction("粘贴\tCtrl+V")
+            a_paste.setEnabled(can_paste)
 
         act = menu.exec(self.viewport().mapToGlobal(pos))
         if act is None:
@@ -926,6 +1126,19 @@ class NodeList(QTreeWidget):
                 self.reload()
                 self.select_node(chk_nd.id)
                 self.changed.emit()
+        elif act == a_copy and n is not None:
+            self.copy_node(n)
+        elif act == a_cut and n is not None:
+            self.cut_node(n)
+        elif act == a_paste:
+            if n is not None:
+                lst = self._owner(n)
+                idx = next((i for i, x in enumerate(lst) if x.id == n.id), len(lst) - 1)
+                self.paste_node_at(lst, idx + 1)
+            elif is_anchor:
+                self.paste_node_at(append_target, len(append_target))
+            else:
+                self.paste_node_at(self.flow.nodes, len(self.flow.nodes))
         elif act == a_dup:
             self._duplicate(n)
         elif act == a_del:
@@ -935,9 +1148,9 @@ class NodeList(QTreeWidget):
         elif act == a_down:
             self._move(1)
         elif act == a_wrap_if:
-            self._wrap(n, Node(type=N_IF))
+            self._wrap(n, Node(type=N_IF, on_fail="return_false"))
         elif act == a_wrap_loop:
-            self._wrap(n, Node(type=N_LOOP))
+            self._wrap(n, Node(type=N_LOOP, on_fail="return_false"))
 
     def _prompt_call_ref(self, node: Node) -> bool:
         ref, ok = QInputDialog.getText(

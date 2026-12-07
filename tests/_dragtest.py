@@ -191,6 +191,137 @@ with tempfile.TemporaryDirectory() as td:
         blocked = True
     check("workspace blocks folder into descendant", blocked)
 
+# 7) 从 FileTree 拖出 .flow 到 NodeList / ScreenView 创建引用流节点
+from PySide6.QtCore import QPoint, QPointF  # noqa: E402
+from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent  # noqa: E402
+from AutoProject.ui.file_tree import FileTree, MIME_TYPE as MIME_FLOW_PATH  # noqa: E402
+from AutoProject.ui.screen_view import ScreenView  # noqa: E402
+from AutoProject.ui.main_window import MainWindow  # noqa: E402
+
+with tempfile.TemporaryDirectory() as td7:
+    ws7 = Workspace(root=pathlib.Path(td7))
+    ws7.ensure()
+    ws7.new_folder(ws7.root, "components")
+    ws7.new_folder(ws7.root, "flows")
+    f_comp = ws7.root / "components" / "打开游戏.flow"
+    ws7.write_flow(f_comp, FlowFile(name="打开游戏"))
+    f_host = ws7.root / "flows" / "主流程.flow"
+    ws7.write_flow(
+        f_host,
+        FlowFile(name="主流程", nodes=[Node(type=N_IF, then=[]), mk(5)]),
+    )
+
+    ft = FileTree()
+    ft.set_workspace(ws7)
+    root_it = ft.topLevelItem(0)
+    comp_dir_it = root_it.child(0)
+    comp_file_it = comp_dir_it.child(0)
+
+    mime_dir = ft.mimeData([comp_dir_it])
+    check("folder mime has no flow path", not mime_dir.hasFormat(MIME_FLOW_PATH))
+
+    mime_flow = ft.mimeData([comp_file_it])
+    check("flow mime has flow path", mime_flow.hasFormat(MIME_FLOW_PATH))
+    check(
+        "flow mime encodes file path",
+        bytes(mime_flow.data(MIME_FLOW_PATH)).decode("utf-8") == str(f_comp),
+    )
+
+    # NodeList 接收外部拖入（插入到 if.then 分支）
+    nl7 = NodeList()
+    nl7.resize(400, 300)
+    host_flow = ws7.read_flow(f_host)
+    nl7.flow_path = f_host
+    nl7.set_flow(host_flow)
+    nl7.show()
+    app.processEvents()
+
+    dropped_nl = []
+    nl7.flow_dropped.connect(lambda p, lst, idx: dropped_nl.append((p, lst, idx)))
+    if_item = nl7.topLevelItem(0)
+    then_anchor = if_item.child(0)
+    anchor_pos = nl7.visualItemRect(then_anchor).center()
+
+    ev_enter = QDragEnterEvent(QPointF(anchor_pos), Qt.CopyAction | Qt.MoveAction, mime_flow, Qt.LeftButton, Qt.NoModifier)
+    nl7.dragEnterEvent(ev_enter)
+    check("nodelist accepts flow dragEnter", ev_enter.isAccepted() and ev_enter.dropAction() == Qt.CopyAction)
+
+    ev_move = QDragMoveEvent(QPointF(anchor_pos), Qt.CopyAction | Qt.MoveAction, mime_flow, Qt.LeftButton, Qt.NoModifier)
+    nl7.dragMoveEvent(ev_move)
+    check("nodelist accepts flow dragMove", ev_move.isAccepted())
+
+    ev_drop = QDropEvent(QPointF(anchor_pos), Qt.CopyAction | Qt.MoveAction, mime_flow, Qt.LeftButton, Qt.NoModifier)
+    nl7.dropEvent(ev_drop)
+    check("nodelist drop emits flow_dropped", len(dropped_nl) == 1)
+    res_then = nl7._resolve_drop(then_anchor, QAbstractItemView.OnItem)
+    check(
+        "nodelist resolve on then anchor targets if.then",
+        res_then is not None and res_then[0] is host_flow.nodes[0].then,
+    )
+
+    # NodeList 拦截自引用
+    self_item = root_it.child(1).child(0)
+    mime_self = ft.mimeData([self_item])
+    ev_self = QDragEnterEvent(QPointF(anchor_pos), Qt.CopyAction | Qt.MoveAction, mime_self, Qt.LeftButton, Qt.NoModifier)
+    nl7.dragEnterEvent(ev_self)
+    check("nodelist blocks self-reference drop", not ev_self.isAccepted())
+
+    # ScreenView 接收拖入与提示状态
+    sv = ScreenView()
+    sv.resize(300, 200)
+    sv.flow_path = f_host
+    sv.show()
+    app.processEvents()
+
+    dropped_sv = []
+    sv.flow_dropped.connect(lambda p: dropped_sv.append(p))
+    center_pt = QPointF(150, 100)
+
+    sv_enter = QDragEnterEvent(center_pt, Qt.CopyAction | Qt.MoveAction, mime_flow, Qt.LeftButton, Qt.NoModifier)
+    sv.dragEnterEvent(sv_enter)
+    check("screenview accepts flow dragEnter", sv_enter.isAccepted() and sv._flow_drag_name == "打开游戏")
+
+    sv_leave = QDragLeaveEvent()
+    sv.dragLeaveEvent(sv_leave)
+    check("screenview clears overlay on dragLeave", sv._flow_drag_name is None)
+
+    sv_enter2 = QDragEnterEvent(center_pt, Qt.CopyAction | Qt.MoveAction, mime_flow, Qt.LeftButton, Qt.NoModifier)
+    sv.dragEnterEvent(sv_enter2)
+    sv_drop = QDropEvent(center_pt, Qt.CopyAction | Qt.MoveAction, mime_flow, Qt.LeftButton, Qt.NoModifier)
+    sv.dropEvent(sv_drop)
+    check("screenview drop emits flow_dropped", dropped_sv == [str(f_comp)] and sv._flow_drag_name is None)
+
+    sv_self = QDragEnterEvent(center_pt, Qt.CopyAction | Qt.MoveAction, mime_self, Qt.LeftButton, Qt.NoModifier)
+    sv.dragEnterEvent(sv_self)
+    check("screenview blocks self-reference drop", not sv_self.isAccepted())
+
+    # MainWindow 端到端插入验证
+    mw = MainWindow()
+    mw.set_workspace(ws7.root)
+    mw.open_flow(f_host)
+    tab = mw.current_tab
+    assert tab is not None
+    mw._on_drop_flow_at(tab, str(f_comp), tab.nodes.flow.nodes[0].then, 0)
+    check(
+        "mainwindow drop_at inserts call node in branch",
+        len(tab.nodes.flow.nodes[0].then) == 1
+        and tab.nodes.flow.nodes[0].then[0].type == N_CALL
+        and tab.nodes.flow.nodes[0].then[0].ref == "components/打开游戏.flow"
+        and tab.nodes.flow.nodes[0].then[0].fail_on_false is True,
+    )
+    check(
+        "mainwindow drop_at selects inserted node",
+        tab.nodes.selected_node() is tab.nodes.flow.nodes[0].then[0],
+    )
+    mw._on_drop_flow_end(tab, str(f_comp))
+    check(
+        "mainwindow drop_end appends call node to flow end",
+        len(tab.nodes.flow.nodes) == 3
+        and tab.nodes.flow.nodes[-1].type == N_CALL
+        and tab.nodes.flow.nodes[-1].ref == "components/打开游戏.flow",
+    )
+    mw.close()
+
 passed = sum(1 for _, ok, _ in results if ok)
 for name, ok, detail in results:
     mark = "PASS" if ok else "FAIL"

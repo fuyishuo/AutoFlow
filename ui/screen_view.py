@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QPoint, QPointF, QRect, Qt, Signal
@@ -25,6 +26,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from ..model.workspace import FLOW_EXT
+from .file_tree import MIME_TYPE as MIME_FLOW_PATH
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
@@ -123,12 +127,15 @@ class ScreenView(QLabel):
     hovered = Signal(int, int)        # 原图坐标
     hovered_info = Signal(int, int, object)  # x, y, (r,g,b) 或 None
     image_dropped = Signal(str)       # 拖进来的图片路径
+    flow_dropped = Signal(str)        # 从左侧文件树拖进来的 .flow 路径
     zoom_changed = Signal(float)
     request_max_toggle = Signal()     # F11 / Esc：请主窗口切换放大模式
     request_escape = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self.flow_path: Path | None = None
+        self._flow_drag_name: str | None = None
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -474,8 +481,37 @@ class ScreenView(QLabel):
         self._set_cursor_shape()
         super().enterEvent(ev)
 
-    # ---------------- 拖入图片 ----------------
+    # ---------------- 拖入图片 / 引用流 ----------------
+    @staticmethod
+    def _extract_flow_mime(ev) -> str | None:
+        mime = ev.mimeData()
+        if mime is None or not mime.hasFormat(MIME_FLOW_PATH):
+            return None
+        raw = bytes(mime.data(MIME_FLOW_PATH)).decode("utf-8", errors="ignore").strip()
+        return raw or None
+
+    def _can_accept_flow(self, path_str: str | None) -> bool:
+        if not path_str or not path_str.lower().endswith(FLOW_EXT):
+            return False
+        if self.flow_path is not None:
+            try:
+                if Path(path_str).resolve() == self.flow_path.resolve():
+                    return False
+            except OSError:
+                return False
+        return True
+
     def dragEnterEvent(self, ev) -> None:
+        flow_path = self._extract_flow_mime(ev)
+        if flow_path is not None:
+            if self._can_accept_flow(flow_path):
+                self._flow_drag_name = Path(flow_path).stem
+                self.update()
+                ev.setDropAction(Qt.CopyAction)
+                ev.accept()
+                return
+            ev.ignore()
+            return
         if ev.mimeData().hasUrls():
             for url in ev.mimeData().urls():
                 if url.toLocalFile().lower().endswith(tuple(IMAGE_EXTS)):
@@ -483,7 +519,40 @@ class ScreenView(QLabel):
                     return
         ev.ignore()
 
+    def dragMoveEvent(self, ev) -> None:
+        flow_path = self._extract_flow_mime(ev)
+        if flow_path is not None:
+            if self._can_accept_flow(flow_path):
+                ev.setDropAction(Qt.CopyAction)
+                ev.accept()
+                return
+            ev.ignore()
+            return
+        if ev.mimeData().hasUrls():
+            for url in ev.mimeData().urls():
+                if url.toLocalFile().lower().endswith(tuple(IMAGE_EXTS)):
+                    ev.acceptProposedAction()
+                    return
+        ev.ignore()
+
+    def dragLeaveEvent(self, ev) -> None:
+        if self._flow_drag_name is not None:
+            self._flow_drag_name = None
+            self.update()
+        super().dragLeaveEvent(ev)
+
     def dropEvent(self, ev) -> None:
+        flow_path = self._extract_flow_mime(ev)
+        if flow_path is not None:
+            self._flow_drag_name = None
+            self.update()
+            if self._can_accept_flow(flow_path):
+                ev.setDropAction(Qt.CopyAction)
+                ev.accept()
+                self.flow_dropped.emit(flow_path)
+                return
+            ev.ignore()
+            return
         for url in ev.mimeData().urls():
             path = url.toLocalFile()
             if path.lower().endswith(tuple(IMAGE_EXTS)):
@@ -550,28 +619,58 @@ class ScreenView(QLabel):
                              max(1, int(round(self._tf.zoom))),
                              max(1, int(round(self._tf.zoom)))))
 
+    def _draw_flow_drop_overlay(self, p: QPainter) -> None:
+        if not self._flow_drag_name:
+            return
+        p.save()
+        rect = self.rect().adjusted(4, 4, -4, -4)
+        p.fillRect(rect, QColor(46, 134, 222, 28))
+        pen = QPen(QColor(46, 134, 222), 2, Qt.DashLine)
+        p.setPen(pen)
+        p.drawRoundedRect(rect, 6, 6)
+
+        msg = f"释放以在流末尾引用：{self._flow_drag_name}"
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(msg) + 28
+        th = fm.height() + 16
+        pill = QRect(
+            max(8, (self.width() - tw) // 2),
+            max(8, (self.height() - th) // 2),
+            tw,
+            th,
+        )
+        p.setPen(QPen(QColor(46, 134, 222, 200), 1))
+        p.setBrush(QColor(30, 30, 30, 220))
+        p.drawRoundedRect(pill, 6, 6)
+        p.setPen(QColor(240, 246, 255))
+        p.drawText(pill, Qt.AlignCenter, msg)
+        p.restore()
+
     def paintEvent(self, ev) -> None:
         super().paintEvent(ev)
-        if not self._pix or not self._frame:
-            return
+        if self._pix and self._frame:
+            iw, ih = self._img_size()
+            dst_w = max(1, int(round(iw * self._tf.zoom)))
+            dst_h = max(1, int(round(ih * self._tf.zoom)))
+            mode = Qt.FastTransformation if self._tf.zoom >= NEAREST_ZOOM_THRESHOLD \
+                else Qt.SmoothTransformation
+            scaled = self._pix.scaled(dst_w, dst_h, Qt.IgnoreAspectRatio, mode)
 
-        iw, ih = self._img_size()
-        dst_w = max(1, int(round(iw * self._tf.zoom)))
-        dst_h = max(1, int(round(ih * self._tf.zoom)))
-        mode = Qt.FastTransformation if self._tf.zoom >= NEAREST_ZOOM_THRESHOLD \
-            else Qt.SmoothTransformation
-        scaled = self._pix.scaled(dst_w, dst_h, Qt.IgnoreAspectRatio, mode)
+            p = QPainter(self)
+            p.drawPixmap(QPoint(int(round(self._tf.ox)), int(round(self._tf.oy))), scaled)
+            self._draw_marks(p)
+            self._draw_crosshair(p)
 
-        p = QPainter(self)
-        p.drawPixmap(QPoint(int(round(self._tf.ox)), int(round(self._tf.oy))), scaled)
-        self._draw_marks(p)
-        self._draw_crosshair(p)
-
-        # 拖拽框
-        if self._drag_start is not None and self._drag_cur is not None:
-            p.setPen(QPen(QColor(0, 168, 255), 2))
-            p.drawRect(QRect(self._drag_start.toPoint(), self._drag_cur.toPoint()).normalized())
-        p.end()
+            # 拖拽框
+            if self._drag_start is not None and self._drag_cur is not None:
+                p.setPen(QPen(QColor(0, 168, 255), 2))
+                p.drawRect(QRect(self._drag_start.toPoint(), self._drag_cur.toPoint()).normalized())
+            self._draw_flow_drop_overlay(p)
+            p.end()
+        elif self._flow_drag_name is not None:
+            p = QPainter(self)
+            self._draw_flow_drop_overlay(p)
+            p.end()
 
 
 class ScreenPanel(QWidget):

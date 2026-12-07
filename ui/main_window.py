@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QEvent, Qt, QTimer, Signal
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -31,6 +33,7 @@ from ..model.nodes import (
     C_TEMPLATE,
     L_UNTIL,
     N_ACTION,
+    N_CALL,
     N_CHECK,
     N_IF,
     N_LOOP,
@@ -43,6 +46,7 @@ from .file_tree import FileTree
 from .history_field import WindowProfileBar
 from .hotkeys import HotkeyDialog, HotkeyManager, HotkeySpec
 from .node_list import NodeList
+from .output_panel import OutputPanel, OutputTab
 from .props_panel import PropsPanel
 from .screen_view import ScreenPanel
 from .settings import WindowProfile, WindowProfileStore
@@ -55,7 +59,9 @@ class FlowTab(QWidget):
         super().__init__(parent)
         self.path = path
         self.nodes = NodeList()
+        self.nodes.flow_path = path
         self.screen = ScreenPanel()
+        self.screen.view.flow_path = path
         self.history = FlowHistory()
         self._pending_save = False
         self._save_timer = QTimer(self)
@@ -79,7 +85,7 @@ class MainWindow(QMainWindow):
     engine_event = Signal(object)
     history_changed = Signal()
 
-    def __init__(self, dpi_mode: str = "unknown") -> None:
+    def __init__(self, dpi_mode: str = "unknown", store: Optional[WindowProfileStore] = None) -> None:
         super().__init__()
         self.setWindowTitle("AutoProject")
         # 仅当没有已保存几何时使用：不超过屏幕可用区域
@@ -94,9 +100,17 @@ class MainWindow(QMainWindow):
         self.ws: Optional[Workspace] = None
         self.engine: Optional[Engine] = None
         self.current_tab: Optional[FlowTab] = None
-        self.store = WindowProfileStore()
+        self.store = store if store is not None else WindowProfileStore()
+        self._persist_ui_layout = (
+            store is not None
+            or os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+        )
+        self._tab_vsplit_sizes: list[int] = [420, 300]
+        self._last_main_vsplit_sizes: list[int] = [660, 180]
 
         self._build_ui()
+        if self._persist_ui_layout:
+            self._restore_ui_layout()
         self._init_hotkeys()
         self.history_changed.connect(self._sync_history_buttons)
         self._sync_history_buttons()
@@ -262,33 +276,57 @@ class MainWindow(QMainWindow):
         hsplit.addWidget(self.tabs)
 
         self.props = PropsPanel()
+        self.props.set_flow_provider(self._get_var_scan_context)
         self.props.changed.connect(self._on_props_changed)
         self.props.item_selected.connect(self._sync_current_marks)
         self.props.pick_point_requested.connect(self._pick_point)
         self.props.pick_rect_requested.connect(self._pick_rect)
         self.props.pick_rect_for.connect(self._pick_rect_for)
+        self.props.pick_search_for.connect(self._pick_search_for)
         self.props.browse_ref_requested.connect(self._browse_ref)
         self.props.setMinimumWidth(180)
         hsplit.addWidget(self.props)
         hsplit.setSizes([260, 780, 340])
         self.hsplit = hsplit
-        root.addWidget(hsplit, 3)
 
-        # 日志
-        self.log_view = QPlainTextEdit()
-        self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(5000)
-        self.log_view.setMaximumHeight(160)
-        self.log_view.setMinimumHeight(48)
-        self.log_view.setStyleSheet("QPlainTextEdit { font-size: 12px; }")
-        root.addWidget(self.log_view)
+        # 底部 PyCharm 风格多标签输出面板（可关闭标签页、可收起、可拖拽高度）
+        self.output = OutputPanel()
+        self.output.before_collapse.connect(self._remember_main_vsplit)
+        self.log_view = self.output.system_view  # 兼容旧引用（指向系统日志）
+        self._active_run_tab: Optional[OutputTab] = None
+
+        main_vsplit = QSplitter(Qt.Vertical)
+        main_vsplit.setChildrenCollapsible(False)
+        main_vsplit.addWidget(hsplit)
+        main_vsplit.addWidget(self.output)
+        main_vsplit.setStretchFactor(0, 1)
+        main_vsplit.setStretchFactor(1, 0)
+        main_vsplit.setSizes(list(self._last_main_vsplit_sizes))
+        main_vsplit.splitterMoved.connect(self._remember_main_vsplit)
+        self.main_vsplit = main_vsplit
+        root.addWidget(main_vsplit, 1)
+
+        # 输出面板收起时在最底部显示一条极简展开栏
+        self._output_bar = QWidget()
+        obar = QHBoxLayout(self._output_bar)
+        obar.setContentsMargins(2, 0, 2, 0)
+        b_show_out = QPushButton("▴ 输出")
+        b_show_out.setFixedHeight(22)
+        b_show_out.setFocusPolicy(Qt.NoFocus)
+        b_show_out.clicked.connect(self._reopen_output_panel)
+        obar.addWidget(b_show_out)
+        obar.addStretch(1)
+        self._output_bar.hide()
+        root.addWidget(self._output_bar)
+        self.output.visibility_changed.connect(self._on_output_visibility_changed)
 
         # ---- 放大模式状态 ----
         self._screen_max_mode = False
         self._saved_split_sizes: list[int] | None = None
+        self._saved_main_vsplit_sizes: list[int] | None = None
         self._saved_screen_mode: str | None = None
         self._saved_log_visible = True
-        self._rect_target: tuple[int, str] | None = None
+        self._rect_target: tuple[int, str, str] | None = None
 
         # 画面区“放大画面”按钮：由主窗口接管布局切换
         self._wire_screen_max_buttons()
@@ -366,7 +404,124 @@ class MainWindow(QMainWindow):
         self._reload_ws_combo()
 
     def log(self, text: str) -> None:
-        self.log_view.appendPlainText(text)
+        self.output.append_system(text)
+
+    def _reopen_output_panel(self) -> None:
+        if self.output.tabs.count() == 0:
+            self.output.open_system_tab()
+        else:
+            self.output.expand()
+
+    def _on_output_visibility_changed(self, vis: bool) -> None:
+        self._output_bar.setVisible((not vis) and (not self._screen_max_mode))
+        if vis and not self._screen_max_mode and len(self._last_main_vsplit_sizes) == 2:
+            if sum(self._last_main_vsplit_sizes) > 0 and self._last_main_vsplit_sizes[1] > 0:
+                self.main_vsplit.setSizes(list(self._last_main_vsplit_sizes))
+
+    def _remember_main_vsplit(self, *_args) -> None:
+        if self._screen_max_mode or not self.output.isVisible():
+            return
+        sizes = list(self.main_vsplit.sizes())
+        if len(sizes) == 2 and sizes[0] > 0 and sizes[1] > 0:
+            self._last_main_vsplit_sizes = sizes
+
+    def _remember_tab_vsplit(self, tab: FlowTab) -> None:
+        if self._screen_max_mode or not tab.nodes.isVisible():
+            return
+        sizes = list(tab.vsplit.sizes())
+        if len(sizes) == 2 and sum(sizes) > 0:
+            self._tab_vsplit_sizes = sizes
+
+    # ---------------- 主窗口几何与布局持久化 ----------------
+    def _ensure_window_on_screen(self) -> None:
+        """防止外接显示器拔掉后窗口恢复在屏幕外不可见。"""
+        if self.isMaximized() or self.isFullScreen():
+            return
+        screens = QGuiApplication.screens()
+        if not screens:
+            return
+        fg = self.frameGeometry()
+        need_w = min(80, max(1, fg.width()))
+        need_h = min(40, max(1, fg.height()))
+        for scr in screens:
+            inter = scr.availableGeometry().intersected(fg)
+            if inter.width() >= need_w and inter.height() >= need_h:
+                return
+        avail = (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
+        w = min(self.width(), avail.width())
+        h = min(self.height(), avail.height())
+        self.resize(w, h)
+        self.move(
+            avail.x() + max(0, (avail.width() - w) // 2),
+            avail.y() + max(0, (avail.height() - h) // 2),
+        )
+
+    def _restore_ui_layout(self) -> None:
+        """启动时恢复上次保存的主窗口位置、大小、最大化状态与面板分割比例。"""
+        data = self.store.ui_layout()
+        if not data:
+            return
+        geo_b64 = data.get("geometry")
+        if isinstance(geo_b64, str) and geo_b64:
+            ba = QByteArray.fromBase64(geo_b64.encode("ascii"))
+            if not ba.isEmpty():
+                self.restoreGeometry(ba)
+                self._ensure_window_on_screen()
+
+        hs = data.get("hsplit")
+        if isinstance(hs, list) and len(hs) == 3 and all(isinstance(v, int) and v >= 0 for v in hs) and sum(hs) > 0:
+            self.hsplit.setSizes(hs)
+
+        vs = data.get("vsplit")
+        if isinstance(vs, list) and len(vs) == 2 and all(isinstance(v, int) and v > 0 for v in vs):
+            self._last_main_vsplit_sizes = list(vs)
+            self.main_vsplit.setSizes(vs)
+
+        tvs = data.get("tab_vsplit")
+        if isinstance(tvs, list) and len(tvs) == 2 and all(isinstance(v, int) and v >= 0 for v in tvs) and sum(tvs) > 0:
+            self._tab_vsplit_sizes = list(tvs)
+
+        if "output_detail" in data:
+            self.output.chk_detail.setChecked(bool(data.get("output_detail", False)))
+
+        if data.get("output_visible", True) is False:
+            self.output.collapse()
+
+    def save_ui_layout(self) -> None:
+        """保存当前主窗口位置、大小、最大化状态与面板分割比例。"""
+        if self._screen_max_mode:
+            hsplit_sizes = list(self._saved_split_sizes or self.hsplit.sizes())
+            vsplit_sizes = list(self._saved_main_vsplit_sizes or self._last_main_vsplit_sizes)
+            output_visible = bool(self._saved_log_visible)
+            saved_tab_v = getattr(self, "_saved_tab_vsplit", {})
+            cur_v = saved_tab_v.get(id(self.current_tab)) if self.current_tab is not None else None
+            tab_vsplit_sizes = list(cur_v) if cur_v else list(self._tab_vsplit_sizes)
+        else:
+            hsplit_sizes = list(self.hsplit.sizes())
+            output_visible = self.output.isVisible()
+            if output_visible:
+                cur_vs = list(self.main_vsplit.sizes())
+                vsplit_sizes = (
+                    cur_vs if (len(cur_vs) == 2 and cur_vs[0] > 0 and cur_vs[1] > 0)
+                    else list(self._last_main_vsplit_sizes)
+                )
+            else:
+                vsplit_sizes = list(self._last_main_vsplit_sizes)
+            if self.current_tab is not None and self.current_tab.nodes.isVisible():
+                cur_tv = list(self.current_tab.vsplit.sizes())
+                if len(cur_tv) == 2 and sum(cur_tv) > 0:
+                    self._tab_vsplit_sizes = cur_tv
+            tab_vsplit_sizes = list(self._tab_vsplit_sizes)
+
+        payload = {
+            "geometry": self.saveGeometry().toBase64().data().decode("ascii"),
+            "hsplit": hsplit_sizes,
+            "vsplit": vsplit_sizes,
+            "tab_vsplit": tab_vsplit_sizes,
+            "output_visible": output_visible,
+            "output_detail": self.output.chk_detail.isChecked(),
+        }
+        self.store.set_ui_layout(payload)
 
     # ---------------- 标签页 ----------------
     def open_flow(self, path: Path) -> None:
@@ -384,6 +539,9 @@ class MainWindow(QMainWindow):
             return
 
         tab = FlowTab(path)
+        if len(self._tab_vsplit_sizes) == 2 and sum(self._tab_vsplit_sizes) > 0:
+            tab.vsplit.setSizes(list(self._tab_vsplit_sizes))
+        tab.vsplit.splitterMoved.connect(lambda _p, _i, t=tab: self._remember_tab_vsplit(t))
         tab.nodes.set_flow(flow)
         tab.history.reset(flow)
         tab._save_timer.timeout.connect(lambda t=tab: self.flush_tab(t))
@@ -395,6 +553,8 @@ class MainWindow(QMainWindow):
         tab.screen.view.point_picked.connect(lambda x, y: self._on_point(tab, x, y))
         tab.screen.view.rect_picked.connect(lambda x, y, w, h: self._on_rect(tab, x, y, w, h))
         tab.screen.view.image_dropped.connect(lambda p: self._on_drop_image(tab, p))
+        tab.screen.view.flow_dropped.connect(lambda p, t=tab: self._on_drop_flow_end(t, p))
+        tab.nodes.flow_dropped.connect(lambda p, lst, idx, t=tab: self._on_drop_flow_at(t, p, lst, idx))
         tab.screen.view.request_escape.connect(self._on_screen_escape)
         self._connect_tab_max_button(tab)
         self._sync_tab_hotkey_tooltips(tab)
@@ -432,6 +592,8 @@ class MainWindow(QMainWindow):
                 updated = None
             if updated is not None:
                 t.path = updated
+                t.nodes.flow_path = updated
+                t.screen.view.flow_path = updated
                 self.tabs.setTabText(i, updated.stem)
 
             # 同步重写已打开标签页内存中的 call 引用，防止下次自动保存把磁盘改回旧路径
@@ -657,6 +819,16 @@ class MainWindow(QMainWindow):
                 return
         view.set_marks()
 
+    def _get_var_scan_context(self) -> tuple[object, tuple[object, ...]]:
+        """提供 (当前标签页 FlowFile, 所有已打开标签页 FlowFile 元组) 供属性面板候选变量扫描。"""
+        cur = self.current_tab.nodes.flow if self.current_tab is not None else None
+        opened = []
+        for i in range(self.tabs.count()):
+            t = self.tabs.widget(i)
+            if isinstance(t, FlowTab) and t.nodes.flow is not None:
+                opened.append(t.nodes.flow)
+        return cur, tuple(opened)
+
     def _on_props_changed(self) -> None:
         t = self.current_tab
         self.commit_edit(
@@ -757,11 +929,32 @@ class MainWindow(QMainWindow):
         tab.screen.view.set_frame(frame)
         self.log(f"抓取全屏 {frame.width}x{frame.height}（原点 = {origin_desc}）")
 
+    def _confirm_screen_change(self, title: str, message: str) -> bool:
+        """在画面区覆盖已有图片/点选/搜索区域前弹窗确认。"""
+        ans = QMessageBox.question(
+            self,
+            title,
+            message,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        return ans == QMessageBox.Yes
+
     def _on_point(self, tab: FlowTab, x: int, y: int) -> None:
         n = tab.nodes.selected_node()
         if n is None:
             self.log(f"点选 ({x},{y})，但没有选中节点")
             return
+        if n.type != N_ACTION:
+            self.log(f"点选 ({x},{y})：当前节点类型不支持点选坐标")
+            return
+        if n.point is not None and list(n.point) != [x, y]:
+            if not self._confirm_screen_change(
+                "确认更改位置",
+                f"当前位置：{tuple(n.point)}\n新位置：({x}, {y})\n\n确定要更改吗？",
+            ):
+                self.log("已取消更改位置")
+                return
         n.point = [x, y]
         self.commit_edit(tab, rebuild_tree=True, selected_id=n.id)
         self.props.show_node(n)
@@ -770,20 +963,30 @@ class MainWindow(QMainWindow):
     # ---------------- 框选 / 点选：写入指定的「项」 ----------------
     def _pick_rect_for(self, n: Node, item_name: str) -> None:
         """属性面板点了「框选 → 写入 项N」：记下目标项，切到框选模式。"""
-        self._rect_target = (id(n), item_name)
+        self._rect_target = (id(n), item_name, "item")
         if self.current_tab:
             self.current_tab.screen.set_mode_silent("rect")
         cond = self._active_condition(n)
         label = cond.item(item_name).name if (cond and cond.item(item_name)) else item_name
         self.log(f"切到框选：结果将写入 {label}")
 
-    def _take_rect_target(self, n: Node) -> str:
-        """取出并清空待写入的项名。"""
+    def _pick_search_for(self, n: Node, item_name: str) -> None:
+        """属性面板点了「在画面上框选搜索范围」：仅更新该项的搜索区域，不替换模板图。"""
+        self._rect_target = (id(n), item_name, "search")
+        if self.current_tab:
+            self.current_tab.screen.set_mode_silent("rect")
+        cond = self._active_condition(n)
+        label = cond.item(item_name).name if (cond and cond.item(item_name)) else item_name
+        self.log(f"切到框选搜索范围：在画面上拖框以设置 {label} 的搜索区域")
+
+    def _take_rect_target(self, n: Node) -> tuple[str, str]:
+        """取出并清空待写入的 (项名, 用途)。"""
         tgt = getattr(self, "_rect_target", None)
         self._rect_target = None
         if tgt and tgt[0] == id(n):
-            return tgt[1]
-        return ""
+            purpose = tgt[2] if len(tgt) >= 3 else "item"
+            return tgt[1], purpose
+        return "", "item"
 
     def _on_rect(self, tab: FlowTab, x: int, y: int, w: int, h: int) -> None:
         n = tab.nodes.selected_node()
@@ -793,6 +996,13 @@ class MainWindow(QMainWindow):
 
         # 读节点：区域直接写入
         if n.type == N_READ:
+            if n.region is not None and list(n.region) != [x, y, w, h]:
+                if not self._confirm_screen_change(
+                    "确认更改 OCR 区域",
+                    f"当前区域：{tuple(n.region)}\n新区域：({x}, {y}, {w}, {h})\n\n确定要更改吗？",
+                ):
+                    self.log("已取消更改 OCR 区域")
+                    return
             n.region = [x, y, w, h]
             self.log(f"已设 OCR 区域 {n.region}")
             self._after_rect(tab, n)
@@ -804,7 +1014,7 @@ class MainWindow(QMainWindow):
             return
 
         # 目标项：优先用面板指定的，否则用当前选中项/第一项（默认看图片）
-        name = self._take_rect_target(n)
+        name, purpose = self._take_rect_target(n)
         if not name:
             name = getattr(n, "_ap2_cur_item", "") or ""
         item = cond.item(name) if name else None
@@ -812,17 +1022,50 @@ class MainWindow(QMainWindow):
             item = cond.items[0] if cond.items else cond.add_item(C_TEMPLATE)
             name = item.name
 
+        # 仅框选搜索范围：不替换模板图，只改 search
+        if purpose == "search":
+            tab.screen.set_mode_silent("auto")
+            new_search = [x, y, max(1, w), max(1, h)]
+            if item.search is not None and list(item.search) != new_search:
+                if not self._confirm_screen_change(
+                    "确认更改搜索范围",
+                    f"当前搜索范围：{tuple(item.search)}\n新搜索范围：{tuple(new_search)}\n\n确定要更改吗？",
+                ):
+                    self.log("已取消更改搜索范围")
+                    return
+            item.search = new_search
+            item._saved_search = list(new_search)
+            self.log(f"已设搜索范围：{item.name} → {tuple(new_search)}")
+            self._after_rect(tab, n)
+            return
+
         # 该项还没定类型（例如原为比较变量）时，默认切到看图片
         if item.kind not in (C_COLOR, C_TEMPLATE):
             item.kind = C_TEMPLATE
 
         if item.kind == C_TEMPLATE:
+            if item.template:
+                if not self._confirm_screen_change(
+                    "确认更改模板图片",
+                    f"{item.name} 已有模板图片：{item.template}\n"
+                    f"新框选区域：({x}, {y}, {w}, {h})\n\n确定替换为新截取的模板图片吗？",
+                ):
+                    self.log("已取消更改模板图片")
+                    return
             if not self._save_rect_as_template(tab, n, item, x, y, w, h):
                 return
             desc = f"{item.name} = 看图片（模板）"
         else:
             from ..model.nodes import Sample
 
+            if item.samples:
+                if not self._confirm_screen_change(
+                    "确认更改颜色采样点",
+                    f"{item.name} 已有 {len(item.samples)} 个颜色采样点。\n"
+                    f"新框选区域：({x}, {y}, {w}, {h})\n\n确定替换吗？",
+                ):
+                    self.log("已取消更改颜色采样点")
+                    return
             pts = [(x, y), (x + w - 1, y), (x, y + h - 1),
                    (x + w - 1, y + h - 1), (x + w // 2, y + h // 2)]
             frame = tab.screen.view._frame
@@ -906,22 +1149,50 @@ class MainWindow(QMainWindow):
                 "图片会被复制到 assets/ 并设为该节点的模板。",
             )
             return
+        item_name = getattr(n, "_ap2_cur_item", "") or ""
+        item = cond.item(item_name) if item_name else None
+        if item is None:
+            item = cond.items[0] if cond.items else cond.add_item(C_TEMPLATE)
+        if item.template:
+            if not self._confirm_screen_change(
+                "确认更改模板图片",
+                f"{item.name} 已有模板图片：{item.template}\n"
+                f"新图片：{Path(path).name}\n\n确定替换吗？",
+            ):
+                self.log("已取消替换模板图片")
+                return
         try:
             name = self.ws.import_asset(Path(path))
         except Exception as e:
             QMessageBox.warning(self, "导入失败", repr(e))
             return
 
-        item_name = getattr(n, "_ap2_cur_item", "") or ""
-        item = cond.item(item_name) if item_name else None
-        if item is None:
-            item = cond.items[0] if cond.items else cond.add_item(C_TEMPLATE)
         item.kind = C_TEMPLATE
         item.template = name
         item.search = None
         self.commit_edit(tab, rebuild_tree=True, selected_id=n.id)
         self.props.show_node(n)
         self.log(f"模板已导入 assets/{name} → {item.name}")
+
+    def _on_drop_flow_at(
+        self, tab: FlowTab, path_str: str, target_list: list[Node], index: int
+    ) -> None:
+        self._insert_dropped_flow(tab, path_str, target_list, index)
+
+    def _on_drop_flow_end(self, tab: FlowTab, path_str: str) -> None:
+        if tab.nodes.flow is None:
+            return
+        self._insert_dropped_flow(tab, path_str, tab.nodes.flow.nodes, len(tab.nodes.flow.nodes))
+
+    def _insert_dropped_flow(
+        self, tab: FlowTab, path_str: str, target_list: list[Node], index: int
+    ) -> None:
+        if not self.ws or tab.nodes.flow is None:
+            return
+        ref = self.ws.normalize_ref(self.ws.rel(Path(path_str)))
+        node = Node(type=N_CALL, ref=ref, on_fail="return_false", fail_on_false=True)
+        tab.nodes.insert_node_at(node, target_list, index)
+        self.log(f"已引用流：{ref}")
 
     def _pick_point(self, n: Node) -> None:
         self.log("在下方画面区点选位置")
@@ -1075,25 +1346,41 @@ class MainWindow(QMainWindow):
 
         self.b_run.setEnabled(False)
         self.b_stop.setEnabled(True)
-        self.log("—" * 30)
+        self._active_run_tab = self.output.open_run_tab(t.path.stem)
+        self.output.append_run(self._active_run_tab, f"▶ 开始运行：{self.ws.rel(t.path)}", is_detail=False)
         self.engine = Engine(self.ws, hook=lambda ev: self.engine_event.emit(ev))
         self.engine.start(t.path, profile.title, profile.size)
 
     def _stop(self) -> None:
         if self.engine:
             self.engine.stop()
-            self.log("已请求停止…")
+            if self._active_run_tab is not None:
+                self.output.append_run(self._active_run_tab, "已请求停止…", is_detail=False)
+            else:
+                self.log("已请求停止…")
 
     def _on_engine_event(self, ev: Event) -> None:
         indent = "  " * max(0, ev.depth)
-        if ev.kind == "node":
-            self.log(f"{indent}▶ {ev.text}")
+        run_tab = self._active_run_tab
+        if ev.kind == "print":
+            if run_tab is not None:
+                self.output.append_run(run_tab, ev.text, is_detail=False)
+            else:
+                self.log(ev.text)
+        elif ev.kind == "node":
+            if run_tab is not None:
+                self.output.append_run(run_tab, f"{indent}▶ {ev.text}", is_detail=True)
         elif ev.kind == "matched":
-            self.log(f"{indent}   {ev.text}  score={ev.score}")
+            if run_tab is not None:
+                self.output.append_run(run_tab, f"{indent}   {ev.text}  score={ev.score}", is_detail=True)
         elif ev.kind == "log":
-            self.log(f"{indent}{ev.text}")
+            if run_tab is not None:
+                self.output.append_run(run_tab, f"{indent}{ev.text}", is_detail=True)
         else:
-            self.log(ev.text)
+            if run_tab is not None:
+                self.output.append_run(run_tab, ev.text, is_detail=False)
+            else:
+                self.log(ev.text)
             if ev.kind in ("done", "stopped", "error"):
                 self.b_run.setEnabled(True)
                 self.b_stop.setEnabled(False)
@@ -1105,6 +1392,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev) -> None:
         self.flush_all()
+        if self._persist_ui_layout:
+            self.save_ui_layout()
         if hasattr(self, "hotkeys"):
             self.hotkeys.dispose()
         if self.engine and self.engine.is_running():
@@ -1147,7 +1436,15 @@ class MainWindow(QMainWindow):
         if on:
             # 记下当前布局
             self._saved_split_sizes = list(self.hsplit.sizes())
-            self._saved_log_visible = self.log_view.isVisible()
+            self._saved_log_visible = self.output.isVisible()
+            if self._saved_log_visible:
+                cur_vs = list(self.main_vsplit.sizes())
+                self._saved_main_vsplit_sizes = (
+                    cur_vs if (len(cur_vs) == 2 and cur_vs[0] > 0 and cur_vs[1] > 0)
+                    else list(self._last_main_vsplit_sizes)
+                )
+            else:
+                self._saved_main_vsplit_sizes = list(self._last_main_vsplit_sizes)
             self._saved_tab_vsplit = {}
             for i in range(self.tabs.count()):
                 t = self.tabs.widget(i)
@@ -1156,7 +1453,8 @@ class MainWindow(QMainWindow):
 
             self.tree.hide()
             self.props.hide()
-            self.log_view.hide()
+            self.output.hide()
+            self._output_bar.hide()
             t = self.current_tab
             if t is not None:
                 t.nodes.hide()
@@ -1176,7 +1474,10 @@ class MainWindow(QMainWindow):
             self.tree.show()
             self.props.show()
             if self._saved_log_visible:
-                self.log_view.show()
+                self.output.show()
+                self._output_bar.hide()
+            else:
+                self._output_bar.show()
             t = self.current_tab
             if t is not None:
                 t.nodes.show()
@@ -1185,6 +1486,8 @@ class MainWindow(QMainWindow):
 
             if self._saved_split_sizes:
                 self.hsplit.setSizes(self._saved_split_sizes)
+            if self._saved_log_visible and self._saved_main_vsplit_sizes:
+                self.main_vsplit.setSizes(self._saved_main_vsplit_sizes)
             saved_v = getattr(self, "_saved_tab_vsplit", {})
             for i in range(self.tabs.count()):
                 tt = self.tabs.widget(i)

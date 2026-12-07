@@ -56,13 +56,39 @@ check("cond roundtrip", n2.cond.samples[0].rgb == (3, 4, 5))
 f = FlowFile(name="t", nodes=[n])
 check("flow roundtrip", FlowFile.from_dict(f.to_dict()).nodes[0].type == "if")
 
-# ---------- 引擎无窗口时报错 ----------
-from AutoProject.core.engine import Engine
+# ---------- 变量十进制运算与浮点容差比较 ----------
+from AutoProject.core.engine import Engine, _Ctx
+from AutoProject.core.recognize.evaluator import Evaluator
+from AutoProject.model.nodes import C_VAR, CondItem, N_SET
 from AutoProject.model.workspace import Workspace
 
 events = []
 ws = Workspace(root=pathlib.Path("AutoProject/AutoData"))
 eng = Engine(ws, hook=events.append)
+
+ctx = _Ctx(win=None, title="None", variables={})
+eng._run_nodes([
+    Node(type=N_SET, var="x", op="=", value=0.1),
+    Node(type=N_SET, var="x", op="+=", value=0.2),
+], ctx, depth=0)
+check("decimal add 0.1+0.2 == 0.3", ctx.variables["x"] == 0.3)
+
+eng._run_nodes([Node(type=N_SET, var="y", op="=", value=1.0)]
+               + [Node(type=N_SET, var="y", op="-=", value=0.1) for _ in range(10)],
+               ctx, depth=0)
+check("decimal sub 1.0 - 0.1*10 == 0.0", ctx.variables["y"] == 0.0)
+
+ev = Evaluator(ws.assets_dir)
+raw_vars = {"z": 0.1 + 0.2}  # 0.30000000000000004
+check("var == tol", ev.evaluate_item(CondItem(kind=C_VAR, var="z", op="==", value=0.3), frame, raw_vars).ok)
+check("var != tol", not ev.evaluate_item(CondItem(kind=C_VAR, var="z", op="!=", value=0.3), frame, raw_vars).ok)
+check("var <= tol", ev.evaluate_item(CondItem(kind=C_VAR, var="z", op="<=", value=0.3), frame, raw_vars).ok)
+check("var >= tol", ev.evaluate_item(CondItem(kind=C_VAR, var="z", op=">=", value=0.3), frame, raw_vars).ok)
+check("var > tol", not ev.evaluate_item(CondItem(kind=C_VAR, var="z", op=">", value=0.3), frame, raw_vars).ok)
+check("var < tol", not ev.evaluate_item(CondItem(kind=C_VAR, var="z", op="<", value=0.3), frame, raw_vars).ok)
+check("var > real diff", ev.evaluate_item(CondItem(kind=C_VAR, var="z", op=">", value=0.29), frame, raw_vars).ok)
+
+# ---------- 引擎无窗口时报错 ----------
 eng.start(ws.root / "ab2/flows/x.flow", "不存在的窗口标题ZZZ", None)
 eng._thread.join(timeout=10)
 kinds = [e.kind for e in events]

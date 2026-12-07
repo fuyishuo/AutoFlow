@@ -97,10 +97,11 @@ class WindowProfileStore:
     """窗口配置历史，存 QSettings。"""
 
     KEY = "window_profiles"
+    UI_LAYOUT_KEY = "main_window_layout"
     LIMIT = 30
 
-    def __init__(self) -> None:
-        self._s = QSettings(SETTINGS_ORG, SETTINGS_APP)
+    def __init__(self, settings: Optional[QSettings] = None) -> None:
+        self._s = settings if settings is not None else QSettings(SETTINGS_ORG, SETTINGS_APP)
 
     def items(self) -> list[WindowProfile]:
         raw = self._s.value(self.KEY, "")
@@ -181,3 +182,18 @@ class WindowProfileStore:
 
     def set_last_workspace(self, path: str) -> None:
         self._s.setValue("last_workspace", (path or "").strip())
+
+    # ---- 主窗口位置、大小与内部布局 ----
+    def ui_layout(self) -> dict:
+        raw = self._s.value(self.UI_LAYOUT_KEY, "")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def set_ui_layout(self, data: dict) -> None:
+        self._s.setValue(self.UI_LAYOUT_KEY, json.dumps(data, ensure_ascii=False))
+        self._s.sync()

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QMimeData, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -242,6 +242,22 @@ class FileTree(QTreeWidget):
             return False
         return True
 
+    def mimeTypes(self) -> list[str]:
+        types = list(super().mimeTypes())
+        if MIME_TYPE not in types:
+            types.append(MIME_TYPE)
+        return types
+
+    def mimeData(self, items: list[QTreeWidgetItem]) -> QMimeData:
+        mime = super().mimeData(items)
+        if len(items) == 1:
+            it = items[0]
+            raw = it.data(0, ROLE_PATH)
+            is_dir = bool(it.data(0, ROLE_ISDIR))
+            if raw and not is_dir and str(raw).lower().endswith(FLOW_EXT):
+                mime.setData(MIME_TYPE, str(raw).encode("utf-8"))
+        return mime
+
     def startDrag(self, supportedActions) -> None:
         it = self.currentItem()
         if it is None or not self.ws:
@@ -250,8 +266,11 @@ class FileTree(QTreeWidget):
         if p.resolve() == self.ws.root.resolve():
             return
         self._drag_path = p
+        actions = supportedActions
+        if not bool(it.data(0, ROLE_ISDIR)) and p.suffix.lower() == FLOW_EXT:
+            actions = supportedActions | Qt.CopyAction
         try:
-            super().startDrag(supportedActions)
+            super().startDrag(actions)
         finally:
             self._drag_path = None
 

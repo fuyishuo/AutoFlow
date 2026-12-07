@@ -43,29 +43,29 @@ with tempfile.TemporaryDirectory() as td:
     ws = Workspace(root=pathlib.Path(td))
     ws.ensure()
 
-    # 子流 1：显式返回成功，后面的 set 不应执行
+    # 子流 1：显式返回成功，后面的 set 不应执行（用 g.step 供父流观测执行轨迹）
     ws.write_flow(ws.root / "sub_ok.flow", FlowFile(name="sub_ok", nodes=[
-        Node(type=N_SET, var="step", op="=", value=1),
+        Node(type=N_SET, var="g.step", op="=", value=1),
         Node(type=N_RETURN, return_ok=True),
-        Node(type=N_SET, var="step", op="=", value=999),
+        Node(type=N_SET, var="g.step", op="=", value=999),
     ]))
 
     # 子流 2：显式返回失败，后面的 set 不应执行
     ws.write_flow(ws.root / "sub_fail.flow", FlowFile(name="sub_fail", nodes=[
-        Node(type=N_SET, var="step", op="=", value=2),
+        Node(type=N_SET, var="g.step", op="=", value=2),
         Node(type=N_RETURN, return_ok=False),
-        Node(type=N_SET, var="step", op="=", value=999),
+        Node(type=N_SET, var="g.step", op="=", value=999),
     ]))
 
     # 子流 3：无 return 节点，默认返回成功
     ws.write_flow(ws.root / "sub_default.flow", FlowFile(name="sub_default", nodes=[
-        Node(type=N_SET, var="step", op="=", value=3),
+        Node(type=N_SET, var="g.step", op="=", value=3),
     ]))
 
     # 子流 4：节点执行报错 + on_fail="return_false" -> 转为返回失败
     ws.write_flow(ws.root / "sub_err_to_fail.flow", FlowFile(name="sub_err_to_fail", nodes=[
         Node(type=N_ACTION, action="click", point=None, on_fail="return_false"),
-        Node(type=N_SET, var="step", op="=", value=999),
+        Node(type=N_SET, var="g.step", op="=", value=999),
     ]))
 
     eng = Engine(ws)
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as td:
             otherwise=[Node(type=N_SET, var="branch", op="=", value=20)],
         )
     ], ctx, 0)
-    check("sub_ok stops at return", ctx.variables.get("step") == 1.0)
+    check("sub_ok stops at return", ctx.globals.get("step") == 1.0)
     check("sub_ok result_var=1", ctx.variables.get("r1") == 1.0)
     check("sub_ok runs then branch", ctx.variables.get("branch") == 10.0)
 
@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as td:
             otherwise=[Node(type=N_SET, var="branch", op="=", value=20)],
         )
     ], ctx, 0)
-    check("sub_fail stops at return", ctx.variables.get("step") == 2.0)
+    check("sub_fail stops at return", ctx.globals.get("step") == 2.0)
     check("sub_fail result_var=0", ctx.variables.get("r2") == 0.0)
     check("sub_fail runs otherwise branch", ctx.variables.get("branch") == 20.0)
 
@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory() as td:
     ], ctx, 0)
     check("on_fail=return_false returns False", ctx.variables.get("r4") == 0.0)
     check("on_fail=return_false runs otherwise", ctx.variables.get("caught") == 1.0)
-    check("on_fail=return_false skips rest of subflow", "step" not in ctx.variables)
+    check("on_fail=return_false skips rest of subflow", "step" not in ctx.globals)
 
     # 5) fail_on_false=True + on_fail="stop" -> 抛 RunError
     ctx = _Ctx(win=None)
