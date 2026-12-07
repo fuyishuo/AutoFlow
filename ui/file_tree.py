@@ -12,7 +12,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, Qt, Signal
+from PySide6.QtCore import QMimeData, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -29,10 +30,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..model.workspace import FLOW_EXT, RefHit, Workspace, WorkspaceError
+from ..model.workspace import AssetRefHit, FLOW_EXT, RefHit, Workspace, WorkspaceError
 
 ROLE_PATH = Qt.UserRole + 1
 ROLE_ISDIR = Qt.UserRole + 2
+ROLE_IS_ASSET = Qt.UserRole + 3
+ROLE_IS_ASSET_DIR = Qt.UserRole + 4
 MIME_TYPE = "application/x-ap2-flow"
 
 
@@ -128,8 +131,239 @@ class _DanglingRefsDialog(QDialog):
             self._on_open(fp)
 
 
+class AssetUsageDialog(QDialog):
+    """查看 assets 图片的缩略图预览与全部引用列表：支持滚轮/按键切图、重命名重构、双击跳转与删除。"""
+
+    def __init__(
+        self,
+        ws: Workspace,
+        assets: list[Path],
+        start_index: int = 0,
+        on_jump=None,
+        on_rename=None,
+        on_delete=None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(540, 420)
+        self._ws = ws
+        self._assets = list(assets)
+        self._idx = max(0, min(start_index, len(self._assets) - 1)) if self._assets else 0
+        self._on_jump = on_jump
+        self._on_rename = on_rename
+        self._on_delete = on_delete
+        self._cur_refs: list[AssetRefHit] = []
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        # 顶部导航栏（上一张 / 计数 / 下一张）
+        nav = QHBoxLayout()
+        self._b_prev = QPushButton("◀ 上一张")
+        self._b_prev.setFocusPolicy(Qt.NoFocus)
+        self._b_prev.clicked.connect(lambda: self.step(-1))
+        self._lbl_pos = QLabel()
+        self._lbl_pos.setAlignment(Qt.AlignCenter)
+        self._lbl_pos.setStyleSheet("color: #64748b; font-size: 12px;")
+        self._b_next = QPushButton("下一张 ▶")
+        self._b_next.setFocusPolicy(Qt.NoFocus)
+        self._b_next.clicked.connect(lambda: self.step(1))
+        nav.addWidget(self._b_prev)
+        nav.addWidget(self._lbl_pos, 1)
+        nav.addWidget(self._b_next)
+        root.addLayout(nav)
+
+        # 上方：缩略图预览 + 元信息
+        top = QHBoxLayout()
+        self._preview = QLabel()
+        self._preview.setAlignment(Qt.AlignCenter)
+        self._preview.setFixedSize(200, 130)
+        self._preview.setStyleSheet("background: #1e1e1e; border: 1px solid #cbd5e1; border-radius: 5px;")
+
+        info_box = QVBoxLayout()
+        self._lbl_name = QLabel()
+        self._lbl_meta = QLabel()
+        self._lbl_meta.setStyleSheet("color: #64748b; font-size: 12px;")
+        self._lbl_ref = QLabel()
+        info_box.addWidget(self._lbl_name)
+        info_box.addWidget(self._lbl_meta)
+        info_box.addWidget(self._lbl_ref)
+        info_box.addStretch(1)
+
+        top.addWidget(self._preview)
+        top.addLayout(info_box, 1)
+        root.addLayout(top)
+
+        # 中间：引用列表
+        self._lb = QListWidget()
+        self._lb.itemDoubleClicked.connect(self._jump)
+        root.addWidget(self._lb, 1)
+
+        # 底部操作栏
+        bar = QHBoxLayout()
+        self._b_reveal = QPushButton("在资源管理器中显示")
+        self._b_reveal.clicked.connect(self._reveal_cur)
+        bar.addWidget(self._b_reveal)
+
+        if self._on_rename is not None:
+            self._b_rename = QPushButton("重命名…")
+            self._b_rename.clicked.connect(self._do_rename)
+            bar.addWidget(self._b_rename)
+
+        if self._on_delete is not None:
+            self._b_del = QPushButton("删除此图片")
+            self._b_del.setStyleSheet("color: #dc2626;")
+            self._b_del.clicked.connect(self._do_delete)
+            bar.addWidget(self._b_del)
+
+        bar.addStretch(1)
+        b_close = QPushButton("关闭")
+        b_close.setDefault(True)
+        b_close.clicked.connect(self.accept)
+        bar.addWidget(b_close)
+        root.addLayout(bar)
+
+        self._refresh_view()
+
+    def current_path(self) -> Path | None:
+        if 0 <= self._idx < len(self._assets):
+            return self._assets[self._idx]
+        return None
+
+    def step(self, delta: int) -> bool:
+        """切换到上一张 (-1) 或下一张 (+1)，循环首尾。"""
+        if len(self._assets) <= 1:
+            return False
+        self._idx = (self._idx + delta) % len(self._assets)
+        self._refresh_view()
+        return True
+
+    def wheelEvent(self, ev) -> None:
+        dy = ev.angleDelta().y()
+        if dy != 0 and len(self._assets) > 1:
+            self.step(1 if dy < 0 else -1)
+            ev.accept()
+            return
+        super().wheelEvent(ev)
+
+    def keyPressEvent(self, ev) -> None:
+        if ev.key() in (Qt.Key_Right, Qt.Key_Down):
+            if self.step(1):
+                ev.accept()
+                return
+        elif ev.key() in (Qt.Key_Left, Qt.Key_Up):
+            if self.step(-1):
+                ev.accept()
+                return
+        super().keyPressEvent(ev)
+
+    def _refresh_view(self) -> None:
+        img_path = self.current_path()
+        if img_path is None:
+            self.accept()
+            return
+        rel_name = self._ws.asset_rel(img_path)
+        self.setWindowTitle(f"图片素材：{rel_name}")
+        total = len(self._assets)
+        self._lbl_pos.setText(f"{self._idx + 1} / {total}（滚轮或方向键切换图片）")
+        self._b_prev.setEnabled(total > 1)
+        self._b_next.setEnabled(total > 1)
+
+        pix = QPixmap(str(img_path))
+        if not pix.isNull():
+            self._preview.setPixmap(pix.scaled(192, 122, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            dim_s = f"{pix.width()} × {pix.height()}"
+        else:
+            self._preview.setPixmap(QPixmap())
+            self._preview.setText("无法预览")
+            dim_s = "未知尺寸"
+
+        try:
+            size_kb = img_path.stat().st_size / 1024.0
+            size_s = f"{size_kb:.1f} KB"
+        except OSError:
+            size_s = ""
+
+        self._cur_refs = self._ws.find_asset_references(img_path)
+        self._lbl_name.setText(f"<b>{rel_name}</b>")
+        self._lbl_meta.setText(f"尺寸：{dim_s}　大小：{size_s}")
+        if self._cur_refs:
+            self._lbl_ref.setText(f"被引用：<b>{len(self._cur_refs)}</b> 处（双击下方条目可跳转）")
+            self._lbl_ref.setStyleSheet("color: #0369a1;")
+        else:
+            self._lbl_ref.setText("⚠ 当前没有任何 .flow 引用此图片")
+            self._lbl_ref.setStyleSheet("color: #d97706; font-weight: 600;")
+
+        self._lb.clear()
+        if not self._cur_refs:
+            it = QListWidgetItem("（无引用）")
+            it.setFlags(Qt.NoItemFlags)
+            self._lb.addItem(it)
+        else:
+            for r in self._cur_refs:
+                note_s = f"  # {r.note}" if r.note else ""
+                it = QListWidgetItem(f"{r.flow_rel}   →   [{r.node_type}] {r.item_name}{note_s}")
+                it.setData(Qt.UserRole, (r.flow_path, r.node_id))
+                self._lb.addItem(it)
+
+    def _reveal_cur(self) -> None:
+        p = self.current_path()
+        if p is not None:
+            _reveal_in_explorer(p)
+
+    def _do_rename(self) -> None:
+        p = self.current_path()
+        if p is None or self._on_rename is None:
+            return
+        new_name, ok = QInputDialog.getText(
+            self, "重命名图片（同步重构全部引用）", "新文件名（可省略后缀）：", text=p.stem
+        )
+        if not ok or not new_name.strip():
+            return
+        new_path = self._on_rename(p, new_name.strip())
+        if new_path is not None:
+            self._assets = self._ws.list_assets()
+            try:
+                self._idx = self._assets.index(new_path)
+            except ValueError:
+                self._idx = min(self._idx, max(0, len(self._assets) - 1))
+            self._refresh_view()
+
+    def _do_delete(self) -> None:
+        p = self.current_path()
+        if p is None or self._on_delete is None:
+            return
+        if self._cur_refs:
+            ans = QMessageBox.warning(
+                self,
+                "图片仍被引用",
+                f"「{p.name}」仍被 {len(self._cur_refs)} 处引用，删除后相关条件将无法匹配。\n\n确定仍要删除吗？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self._on_delete(p)
+        self._assets.pop(self._idx)
+        if not self._assets:
+            self.accept()
+            return
+        self._idx = min(self._idx, len(self._assets) - 1)
+        self._refresh_view()
+
+    def _jump(self, it: QListWidgetItem) -> None:
+        data = it.data(Qt.UserRole)
+        if data and self._on_jump is not None:
+            self._on_jump(data[0], data[1])
+            self.accept()
+
+
 class FileTree(QTreeWidget):
     open_requested = Signal(Path)      # 用户要打开某个 .flow
+    asset_clicked = Signal(Path)       # 用户点击了 assets 里的某张图片
+    asset_rename_requested = Signal(Path)
+    organize_assets_requested = Signal()
+    clean_unused_assets_requested = Signal()
     workspace_changed = Signal()       # 结构变化，需要刷新
     before_mutate = Signal()           # 移动/重命名/删除/扫描前发出，让主窗口先刷盘
     path_moved = Signal(Path, Path)    # (old_path, new_path) 移动或重命名后通知主窗口
@@ -143,6 +377,7 @@ class FileTree(QTreeWidget):
         self.setHeaderHidden(True)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_menu)
+        self.itemClicked.connect(self._on_click)
         self.itemDoubleClicked.connect(self._on_double_click)
         # 支持拖动文件/文件夹换目录：由 dropEvent 真正移动磁盘文件并重写引用
         self.setDragEnabled(True)
@@ -150,11 +385,19 @@ class FileTree(QTreeWidget):
         self.setDropIndicatorShown(True)
         self.setDragDropMode(QAbstractItemView.InternalMove)
         self.setDefaultDropAction(Qt.MoveAction)
-        self.setStyleSheet(
-            "QTreeWidget { font-size: 13px; }"
-            "QTreeWidget::item { height: 22px; }"
-        )
         self.setUniformRowHeights(True)
+        self.set_font_size(13)
+
+    def set_font_size(self, px: int) -> None:
+        px = max(9, min(22, int(px)))
+        row_h = max(22, int(px * 1.95))
+        icon_sz = max(16, row_h - 4)
+        self.setIconSize(QSize(icon_sz, icon_sz))
+        self.setStyleSheet(
+            f"QTreeWidget {{ font-size: {px}px; }}"
+            f"QTreeWidget::item {{ height: {row_h}px; }}"
+        )
+        self.doItemsLayout()
 
     # ---------------- 载入 ----------------
     def set_workspace(self, ws: Workspace) -> None:
@@ -174,9 +417,67 @@ class FileTree(QTreeWidget):
         root_item.setFlags((root_item.flags() & ~Qt.ItemIsDragEnabled) | Qt.ItemIsDropEnabled)
         self.addTopLevelItem(root_item)
         self._fill(root_item, self.ws.root)
+        assets_item = self._fill_assets(root_item)
         self.blockSignals(False)
-        # 默认全展开，文件不多时一目了然
+        # 默认全展开，但 assets 目录保持折叠避免图片多时刷屏
         self.expandAll()
+        if assets_item is not None:
+            assets_item.setExpanded(False)
+
+    def _make_asset_item(self, img_p: Path, used: set[str]) -> QTreeWidgetItem:
+        assert self.ws
+        rel = self.ws.asset_rel(img_p)
+        is_used = rel in used
+        label = img_p.name if is_used else f"{img_p.name} (未引用)"
+        it = QTreeWidgetItem([label])
+        pix = QPixmap(str(img_p))
+        if not pix.isNull():
+            thumb = pix.scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            it.setIcon(0, QIcon(thumb))
+        else:
+            it.setText(0, f"🖼 {label}")
+        it.setData(0, ROLE_PATH, str(img_p))
+        it.setData(0, ROLE_ISDIR, False)
+        it.setData(0, ROLE_IS_ASSET, True)
+        it.setFlags(it.flags() & ~Qt.ItemIsDragEnabled & ~Qt.ItemIsDropEnabled)
+        if not is_used:
+            it.setForeground(0, QColor("#94a3b8"))
+        return it
+
+    def _fill_assets(self, root_item: QTreeWidgetItem) -> QTreeWidgetItem | None:
+        assert self.ws
+        all_imgs = self.ws.list_assets()
+        used = set(self.ws.collect_all_asset_references().keys()) if all_imgs else set()
+        unused_cnt = sum(1 for p in all_imgs if self.ws.asset_rel(p) not in used)
+        suffix = f" · {unused_cnt} 未引用" if unused_cnt else ""
+        folder_item = QTreeWidgetItem([f"🖼 assets ({len(all_imgs)}{suffix})"])
+        folder_item.setData(0, ROLE_PATH, str(self.ws.assets_dir))
+        folder_item.setData(0, ROLE_ISDIR, True)
+        folder_item.setData(0, ROLE_IS_ASSET_DIR, True)
+        folder_item.setFlags(folder_item.flags() & ~Qt.ItemIsDragEnabled & ~Qt.ItemIsDropEnabled)
+        root_item.addChild(folder_item)
+
+        # 1) 项目图片子文件夹（如 assets/ab2/、assets/demo/）
+        for sub_dir in self.ws.list_asset_folders():
+            sub_imgs = self.ws.list_assets(sub_dir)
+            sub_item = QTreeWidgetItem([f"📁 {sub_dir.name} ({len(sub_imgs)})"])
+            sub_item.setData(0, ROLE_PATH, str(sub_dir))
+            sub_item.setData(0, ROLE_ISDIR, True)
+            sub_item.setData(0, ROLE_IS_ASSET_DIR, True)
+            sub_item.setFlags(sub_item.flags() & ~Qt.ItemIsDragEnabled & ~Qt.ItemIsDropEnabled)
+            folder_item.addChild(sub_item)
+            for img_p in sub_imgs:
+                sub_item.addChild(self._make_asset_item(img_p, used))
+
+        # 2) 平铺在 assets/ 根目录下的图片
+        if self.ws.assets_dir.is_dir():
+            root_imgs = sorted(
+                [p for p in self.ws.assets_dir.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}],
+                key=lambda p: p.name.lower(),
+            )
+            for img_p in root_imgs:
+                folder_item.addChild(self._make_asset_item(img_p, used))
+        return folder_item
 
     def _fill(self, parent_item: QTreeWidgetItem, folder: Path) -> None:
         assert self.ws
@@ -192,8 +493,15 @@ class FileTree(QTreeWidget):
                 self._fill(item, entry.path)
 
     # ---------------- 交互 ----------------
+    def _on_click(self, item: QTreeWidgetItem, _col: int) -> None:
+        if item and item.data(0, ROLE_IS_ASSET):
+            self.asset_clicked.emit(Path(item.data(0, ROLE_PATH)))
+
     def _on_double_click(self, item: QTreeWidgetItem, _col: int) -> None:
         if not item or item.data(0, ROLE_ISDIR):
+            return
+        if item.data(0, ROLE_IS_ASSET):
+            self.asset_clicked.emit(Path(item.data(0, ROLE_PATH)))
             return
         self.open_requested.emit(Path(item.data(0, ROLE_PATH)))
 
@@ -393,6 +701,55 @@ class FileTree(QTreeWidget):
 
         p = Path(item.data(0, ROLE_PATH))
         is_dir = bool(item.data(0, ROLE_ISDIR))
+
+        if item.data(0, ROLE_IS_ASSET_DIR):
+            a_org = menu.addAction("📂 一键按所属项目归类旧图片…")
+            a_clean = menu.addAction("🧹 一键删除无引用图片…")
+            menu.addSeparator()
+            a_reveal = menu.addAction("在资源管理器中显示")
+            act = menu.exec(self.viewport().mapToGlobal(pos))
+            if act == a_org:
+                self.organize_assets_requested.emit()
+            elif act == a_clean:
+                self.clean_unused_assets_requested.emit()
+            elif act == a_reveal:
+                self.ws.ensure()
+                _reveal_in_explorer(p if p.is_dir() else self.ws.assets_dir)
+            return
+
+        if item.data(0, ROLE_IS_ASSET):
+            a_view = menu.addAction("查看预览与引用")
+            a_ren = menu.addAction("重命名（同步重构引用）…")
+            a_del = menu.addAction("删除图片")
+            menu.addSeparator()
+            a_reveal = menu.addAction("在资源管理器中显示")
+            act = menu.exec(self.viewport().mapToGlobal(pos))
+            if act == a_view:
+                self.asset_clicked.emit(p)
+            elif act == a_ren:
+                self.asset_rename_requested.emit(p)
+            elif act == a_del:
+                self.before_mutate.emit()
+                refs = self.ws.find_asset_references(p)
+                if refs:
+                    ans = QMessageBox.warning(
+                        self,
+                        "图片仍被引用",
+                        f"「{p.name}」仍被 {len(refs)} 处引用，确定仍要删除吗？",
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No,
+                    )
+                    if ans != QMessageBox.Yes:
+                        return
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                self.reload()
+                self.workspace_changed.emit()
+            elif act == a_reveal:
+                _reveal_in_explorer(p)
+            return
 
         if is_dir:
             a_new_flow = menu.addAction("新建流")

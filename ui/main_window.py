@@ -11,6 +11,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -29,6 +30,7 @@ from ..core.engine import Engine, Event
 from ..core.winenv.window import WindowError, get_frame_pos, is_screen_mode, resolve_window
 from ..model.history import FlowHistory, HistorySnapshot
 from ..model.nodes import (
+    A_RANDOM_CLICK,
     C_COLOR,
     C_TEMPLATE,
     L_UNTIL,
@@ -42,7 +44,7 @@ from ..model.nodes import (
     new_id,
 )
 from ..model.workspace import FLOW_EXT, Workspace, WorkspaceError
-from .file_tree import FileTree
+from .file_tree import AssetUsageDialog, FileTree
 from .history_field import WindowProfileBar
 from .hotkeys import HotkeyDialog, HotkeyManager, HotkeySpec
 from .node_list import NodeList
@@ -87,7 +89,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, dpi_mode: str = "unknown", store: Optional[WindowProfileStore] = None) -> None:
         super().__init__()
-        self.setWindowTitle("AutoProject")
+        self.setWindowTitle("AutoFlow")
         # 仅当没有已保存几何时使用：不超过屏幕可用区域
         screen = self.screen().availableGeometry() if self.screen() else None
         if screen:
@@ -107,8 +109,11 @@ class MainWindow(QMainWindow):
         )
         self._tab_vsplit_sizes: list[int] = [420, 300]
         self._last_main_vsplit_sizes: list[int] = [660, 180]
+        self._editor_font_size: int = self.store.editor_font_size(13)
+        self._ui_font_size: int = self.store.ui_font_size(12)
 
         self._build_ui()
+        self.set_ui_font_size(self._ui_font_size, persist=False)
         if self._persist_ui_layout:
             self._restore_ui_layout()
         self._init_hotkeys()
@@ -145,6 +150,7 @@ class MainWindow(QMainWindow):
         if p is None:
             p = WindowProfile(title="Phone-3802c8f6", width=443, height=981)
         self.profile_bar.load_profile(p)
+        self._update_window_pill()
         self.log(f"初始窗口配置：{p.title}  [{p.width}×{p.height}]")
         self._restore_saved_window(p)
 
@@ -178,95 +184,242 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # 顶栏（两行，避免单行控件总宽撑大窗口）
-        top = QVBoxLayout()
-        top.setSpacing(4)
-
-        # ---- 第一行：工作区 ----
-        row1 = QHBoxLayout()
-        self.cb_ws = QComboBox()
+        # ---- 兼容保留的隐藏工作区 ComboBox（供旧测试/脚本读写） ----
+        self.cb_ws = QComboBox(self)
         self.cb_ws.setEditable(True)
-        self.cb_ws.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cb_ws.setMinimumContentsLength(8)
-        self.cb_ws.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.cb_ws.lineEdit().setPlaceholderText("工作区文件夹路径")
         self.cb_ws.activated.connect(self._on_ws_combo_activated)
-        b_open = QPushButton("打开工作区")
-        b_open.clicked.connect(self._open_workspace)
-        b_ws_hist = QPushButton("▾")
-        b_ws_hist.setFixedWidth(26)
-        b_ws_hist.setToolTip("最近工作区（可删除）")
-        b_ws_hist.setFocusPolicy(Qt.NoFocus)
-        b_ws_hist.clicked.connect(lambda: self._show_ws_menu(b_ws_hist))
+        self.cb_ws.currentTextChanged.connect(lambda _t: self._update_ws_header())
+        self.cb_ws.hide()
 
-        row1.addWidget(QLabel("工作区:"))
-        row1.addWidget(self.cb_ws, 1)
-        row1.addWidget(b_ws_hist)
-        row1.addWidget(b_open)
-        top.addLayout(row1)
+        # ---- 紧凑单行顶栏：左 Window 胶囊 | 右 撤销/重做/快捷键 + 运行/停止 ----
+        self.top_bar = QFrame()
+        self.top_bar.setObjectName("TopBar")
+        self.top_bar.setFixedHeight(40)
+        self.top_bar.setStyleSheet("""
+            QFrame#TopBar {
+                background: #f6f7f9;
+                border-bottom: 1px solid #e1e4e8;
+            }
+            QPushButton#WindowPill {
+                background: #ffffff;
+                border: 1px solid #d0d7de;
+                border-radius: 6px;
+                padding: 4px 10px;
+                color: #24292f;
+                font-size: 12px;
+                text-align: left;
+            }
+            QPushButton#WindowPill:hover {
+                background: #eef2f7;
+                border-color: #9fb3c8;
+            }
+            QPushButton#TopIconBtn {
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                color: #374151;
+                font-size: 13px;
+            }
+            QPushButton#TopIconBtn:hover:enabled {
+                background: #e5e9f0;
+                border-color: #d0d7de;
+            }
+            QPushButton#TopIconBtn:disabled {
+                color: #b0b7c3;
+            }
+            QPushButton#RunBtn {
+                background: #2563eb;
+                color: #ffffff;
+                border: none;
+                border-radius: 6px;
+                padding: 4px 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton#RunBtn:hover:enabled {
+                background: #1d4ed8;
+            }
+            QPushButton#RunBtn:disabled {
+                background: #93c5fd;
+            }
+            QPushButton#StopBtn {
+                background: #ffffff;
+                color: #dc2626;
+                border: 1px solid #fca5a5;
+                border-radius: 6px;
+                padding: 4px 10px;
+                font-size: 12px;
+            }
+            QPushButton#StopBtn:hover:enabled {
+                background: #fef2f2;
+                border-color: #ef4444;
+            }
+            QPushButton#StopBtn:disabled {
+                color: #9ca3af;
+                border-color: #e5e7eb;
+                background: #f9fafb;
+            }
+        """)
+        top_lay = QHBoxLayout(self.top_bar)
+        top_lay.setContentsMargins(10, 4, 10, 4)
+        top_lay.setSpacing(6)
 
-        # ---- 第二行：窗口配置 + 操作按钮 ----
-        row2 = QHBoxLayout()
+        # Window 胶囊按钮（点击弹出悬浮配置面板）
+        self.b_window_pill = QPushButton("Window: 全屏  ▾")
+        self.b_window_pill.setObjectName("WindowPill")
+        self.b_window_pill.setFocusPolicy(Qt.NoFocus)
+        self.b_window_pill.setToolTip("点击展开目标窗口配置（标题、尺寸、移动/保存窗口）")
+        self.b_window_pill.clicked.connect(self._toggle_window_popover)
 
-        # 窗口标题 + 尺寸 + 历史，捆绑成一体
-        self.profile_bar = WindowProfileBar()
-        self.profile_bar.size_changed.connect(lambda _w, _h: None)
-
-        b_move = QPushButton("移动窗口")
-        b_move.setToolTip("按长宽数据与后台保存的坐标位置，调整窗口大小并移动窗口")
-        b_move.clicked.connect(self._test_window)
-        b_save_win = QPushButton("保存窗口")
-        b_save_win.setToolTip("把当前窗口的长宽写入尺寸框，并在后台保存位置信息")
-        b_save_win.clicked.connect(self._save_window)
+        # 构建 Window 悬浮面板（Popup，点击外部自动收起）
+        self._build_window_popover()
 
         self.b_undo = QPushButton("↩")
-        self.b_undo.setFixedWidth(30)
+        self.b_undo.setObjectName("TopIconBtn")
+        self.b_undo.setFixedSize(28, 28)
         self.b_undo.setFocusPolicy(Qt.NoFocus)
         self.b_undo.setEnabled(False)
         self.b_undo.clicked.connect(self.undo_current)
 
         self.b_redo = QPushButton("↪")
-        self.b_redo.setFixedWidth(30)
+        self.b_redo.setObjectName("TopIconBtn")
+        self.b_redo.setFixedSize(28, 28)
         self.b_redo.setFocusPolicy(Qt.NoFocus)
         self.b_redo.setEnabled(False)
         self.b_redo.clicked.connect(self.redo_current)
 
         self.b_hotkeys = QPushButton("⌨")
-        self.b_hotkeys.setFixedWidth(30)
+        self.b_hotkeys.setObjectName("TopIconBtn")
+        self.b_hotkeys.setFixedSize(28, 28)
         self.b_hotkeys.setFocusPolicy(Qt.NoFocus)
         self.b_hotkeys.setToolTip("快捷键设置")
         self.b_hotkeys.clicked.connect(self._open_hotkey_dialog)
 
-        self.b_run = QPushButton("运行")
+        sep = QFrame()
+        sep.setFrameShape(QFrame.VLine)
+        sep.setFixedHeight(18)
+        sep.setStyleSheet("color: #d0d7de;")
+
+        self.b_run = QPushButton("▶ 运行")
+        self.b_run.setObjectName("RunBtn")
+        self.b_run.setFixedHeight(28)
+        self.b_run.setFocusPolicy(Qt.NoFocus)
         self.b_run.clicked.connect(self._run)
-        self.b_stop = QPushButton("停止")
+
+        self.b_stop = QPushButton("⏹ 停止")
+        self.b_stop.setObjectName("StopBtn")
+        self.b_stop.setFixedHeight(28)
+        self.b_stop.setFocusPolicy(Qt.NoFocus)
         self.b_stop.clicked.connect(self._stop)
         self.b_stop.setEnabled(False)
 
-        row2.addWidget(QLabel("窗口:"))
-        row2.addWidget(self.profile_bar, 1)
-        row2.addWidget(b_move)
-        row2.addWidget(b_save_win)
-        row2.addWidget(self.b_undo)
-        row2.addWidget(self.b_redo)
-        row2.addWidget(self.b_hotkeys)
-        row2.addWidget(self.b_run)
-        row2.addWidget(self.b_stop)
-        top.addLayout(row2)
-        root.addLayout(top)
+        top_lay.addWidget(self.b_window_pill)
+        top_lay.addStretch(1)
+        top_lay.addWidget(self.b_undo)
+        top_lay.addWidget(self.b_redo)
+        top_lay.addWidget(self.b_hotkeys)
+        top_lay.addWidget(sep)
+        top_lay.addWidget(self.b_run)
+        top_lay.addWidget(self.b_stop)
+        root.addWidget(self.top_bar)
+
+        # 主体容器（保留轻微边距，与顶栏自然分层）
+        body_wrap = QWidget()
+        body_lay = QVBoxLayout(body_wrap)
+        body_lay.setContentsMargins(6, 6, 6, 4)
+        body_lay.setSpacing(4)
 
         # 主体三栏
         hsplit = QSplitter(Qt.Horizontal)
         hsplit.setChildrenCollapsible(True)
+
+        # ---- 左栏：最上方工作区栏（最左「打开」）+ 下方文件树 ----
+        self.left_pane = QWidget()
+        self.left_pane.setMinimumWidth(140)
+        left_lay = QVBoxLayout(self.left_pane)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setSpacing(4)
+
+        self._ws_bar = QFrame()
+        self._ws_bar.setObjectName("WorkspaceBar")
+        self._ws_bar.setFixedHeight(32)
+        self._ws_bar.setStyleSheet("""
+            QFrame#WorkspaceBar {
+                background: #f6f7f9;
+                border: 1px solid #e1e4e8;
+                border-radius: 6px;
+            }
+            QPushButton#OpenWsBtn {
+                background: #ffffff;
+                border: 1px solid #d0d7de;
+                border-radius: 4px;
+                padding: 2px 7px;
+                color: #24292f;
+                font-size: 12px;
+            }
+            QPushButton#OpenWsBtn:hover {
+                background: #eef2f7;
+                border-color: #9fb3c8;
+            }
+            QPushButton#WsNameBtn {
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                padding: 2px 6px;
+                color: #1f2328;
+                font-size: 12px;
+                font-weight: 600;
+                text-align: left;
+            }
+            QPushButton#WsNameBtn:hover {
+                background: #e5e9f0;
+            }
+        """)
+        ws_lay = QHBoxLayout(self._ws_bar)
+        ws_lay.setContentsMargins(4, 3, 4, 3)
+        ws_lay.setSpacing(4)
+
+        self.b_open_ws = QPushButton("📂 打开")
+        self.b_open_ws.setObjectName("OpenWsBtn")
+        self.b_open_ws.setFocusPolicy(Qt.NoFocus)
+        self.b_open_ws.setToolTip("打开工作区文件夹")
+        self.b_open_ws.clicked.connect(self._open_workspace)
+
+        self.b_ws_name = QPushButton("未选择工作区 ▾")
+        self.b_ws_name.setObjectName("WsNameBtn")
+        self.b_ws_name.setFocusPolicy(Qt.NoFocus)
+        self.b_ws_name.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.b_ws_name.setToolTip("点击切换或管理最近工作区")
+        self.b_ws_name.clicked.connect(lambda: self._show_ws_menu(self.b_ws_name))
+
+        self.b_clean_assets = QPushButton("🧹")
+        self.b_clean_assets.setObjectName("OpenWsBtn")
+        self.b_clean_assets.setFixedWidth(28)
+        self.b_clean_assets.setFocusPolicy(Qt.NoFocus)
+        self.b_clean_assets.setToolTip("一键删除 assets 中无引用的图片")
+        self.b_clean_assets.clicked.connect(self._clean_unused_assets)
+
+        ws_lay.addWidget(self.b_open_ws)
+        ws_lay.addWidget(self.b_ws_name, 1)
+        ws_lay.addWidget(self.b_clean_assets)
+        left_lay.addWidget(self._ws_bar)
+
         self.tree = FileTree()
         self.tree.open_requested.connect(self.open_flow)
+        self.tree.asset_clicked.connect(self._show_asset_usage)
+        self.tree.asset_rename_requested.connect(self._rename_asset_prompt)
+        self.tree.organize_assets_requested.connect(self._organize_root_assets)
+        self.tree.clean_unused_assets_requested.connect(self._clean_unused_assets)
         self.tree.before_mutate.connect(self.flush_all)
         self.tree.path_moved.connect(self._on_path_moved)
         self.tree.path_deleted.connect(self._on_path_deleted)
         self.tree.refactor_applied.connect(self._on_refactor_applied)
         self.tree.setMinimumWidth(120)
-        hsplit.addWidget(self.tree)
+        left_lay.addWidget(self.tree, 1)
+        hsplit.addWidget(self.left_pane)
 
         self.tabs = QTabWidget()
         self.tabs.setTabsClosable(True)
@@ -304,7 +457,7 @@ class MainWindow(QMainWindow):
         main_vsplit.setSizes(list(self._last_main_vsplit_sizes))
         main_vsplit.splitterMoved.connect(self._remember_main_vsplit)
         self.main_vsplit = main_vsplit
-        root.addWidget(main_vsplit, 1)
+        body_lay.addWidget(main_vsplit, 1)
 
         # 输出面板收起时在最底部显示一条极简展开栏
         self._output_bar = QWidget()
@@ -317,7 +470,8 @@ class MainWindow(QMainWindow):
         obar.addWidget(b_show_out)
         obar.addStretch(1)
         self._output_bar.hide()
-        root.addWidget(self._output_bar)
+        body_lay.addWidget(self._output_bar)
+        root.addWidget(body_wrap, 1)
         self.output.visibility_changed.connect(self._on_output_visibility_changed)
 
         # ---- 放大模式状态 ----
@@ -331,13 +485,241 @@ class MainWindow(QMainWindow):
         # 画面区“放大画面”按钮：由主窗口接管布局切换
         self._wire_screen_max_buttons()
 
+    # ---------------- Window 悬浮配置面板 ----------------
+    def _build_window_popover(self) -> None:
+        pop = QFrame(self, Qt.Popup | Qt.FramelessWindowHint)
+        pop.setObjectName("WindowPopover")
+        pop.setMinimumWidth(470)
+        pop.setStyleSheet("""
+            QFrame#WindowPopover {
+                background: #ffffff;
+                border: 1px solid #d0d7de;
+                border-radius: 8px;
+            }
+            QLabel#PopTitle {
+                font-size: 12px;
+                font-weight: 600;
+                color: #1f2328;
+            }
+            QLabel#PopTip {
+                font-size: 11px;
+                color: #656d76;
+            }
+            QPushButton#PopActionBtn {
+                background: #f6f8fa;
+                border: 1px solid #d0d7de;
+                border-radius: 5px;
+                padding: 4px 10px;
+                color: #24292f;
+                font-size: 12px;
+            }
+            QPushButton#PopActionBtn:hover {
+                background: #eaeef2;
+                border-color: #9fb3c8;
+            }
+        """)
+        lay = QVBoxLayout(pop)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        title_lbl = QLabel("目标窗口设置")
+        title_lbl.setObjectName("PopTitle")
+        lay.addWidget(title_lbl)
+
+        self.profile_bar = WindowProfileBar()
+        self.profile_bar.size_changed.connect(lambda _w, _h: self._update_window_pill())
+        self.profile_bar.profile_chosen.connect(lambda _p: self._update_window_pill())
+        lay.addWidget(self.profile_bar)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        tip = QLabel("留空或 None 为全屏模式")
+        tip.setObjectName("PopTip")
+
+        b_move = QPushButton("移动窗口")
+        b_move.setObjectName("PopActionBtn")
+        b_move.setToolTip("按长宽数据与后台保存的坐标位置，调整窗口大小并移动窗口")
+        b_move.clicked.connect(self._test_window)
+
+        b_save_win = QPushButton("保存窗口")
+        b_save_win.setObjectName("PopActionBtn")
+        b_save_win.setToolTip("把当前窗口的长宽写入尺寸框，并在后台保存位置信息")
+        b_save_win.clicked.connect(self._save_window)
+
+        act_row.addWidget(tip)
+        act_row.addStretch(1)
+        act_row.addWidget(b_move)
+        act_row.addWidget(b_save_win)
+        lay.addLayout(act_row)
+
+        self._window_popover = pop
+
+    def _toggle_window_popover(self) -> None:
+        if self._window_popover.isVisible():
+            self._window_popover.hide()
+            return
+        pos = self.b_window_pill.mapToGlobal(self.b_window_pill.rect().bottomLeft())
+        self._window_popover.move(pos.x(), pos.y() + 4)
+        self._window_popover.show()
+
+    def _update_window_pill(self) -> None:
+        title = self.profile_bar.title()
+        w, h = self.profile_bar.size()
+        if is_screen_mode(title):
+            label = "Window: 全屏  ▾"
+        else:
+            shown = title if len(title) <= 24 else title[:23] + "…"
+            size_part = f"  {w}×{h}" if (w > 0 and h > 0) else ""
+            label = f"Window: {shown}{size_part}  ▾"
+        self.b_window_pill.setText(label)
+
     # ---------------- 工作区 ----------------
+    def _update_ws_header(self) -> None:
+        raw = self.cb_ws.currentText().strip()
+        if raw:
+            p = Path(raw)
+            name = p.name or raw
+            self.b_ws_name.setText(f"{name} ▾")
+            self.b_ws_name.setToolTip(f"{raw}\n（点击切换或管理最近工作区）")
+        else:
+            self.b_ws_name.setText("未选择工作区 ▾")
+            self.b_ws_name.setToolTip("点击切换或管理最近工作区")
+
     def _open_workspace(self) -> None:
         start = self.cb_ws.currentText().strip() or str(Path.cwd())
         d = QFileDialog.getExistingDirectory(self, "选择工作区文件夹", start)
         if not d:
             return
         self.set_workspace(Path(d))
+
+    def _rename_asset(self, old_path: Path, new_name: str) -> Optional[Path]:
+        if not self.ws:
+            return None
+        self.flush_all()
+        old_rel = self.ws.asset_rel(old_path)
+        try:
+            new_path, hits = self.ws.rename_asset(old_path, new_name)
+        except WorkspaceError as e:
+            QMessageBox.warning(self, "重命名图片失败", str(e))
+            return None
+        if new_path == old_path:
+            return new_path
+        new_rel = self.ws.asset_rel(new_path)
+        # 同步更新所有已打开标签页内存中的模板引用
+        for i in range(self.tabs.count()):
+            t = self.tabs.widget(i)
+            if isinstance(t, FlowTab) and t.nodes.flow is not None:
+                if Workspace.rewrite_flow_asset_refs(t.nodes.flow, old_rel, new_rel) > 0:
+                    t.nodes.reload()
+        if self.current_tab is not None:
+            self.props.show_node(self.current_tab.nodes.selected_node())
+        self.tree.reload()
+        self.log(f"已重命名图片：{old_rel} → {new_rel}（重构 {hits} 处引用）")
+        return new_path
+
+    def _organize_root_assets(self) -> None:
+        if not self.ws:
+            return
+        self.flush_all()
+        moved = self.ws.organize_root_assets()
+        if not moved:
+            QMessageBox.information(
+                self,
+                "归类旧图片",
+                "assets 根目录下没有可唯一归类到某个项目的旧图片（无引用或被多个项目共用的图片会保留在根目录）。",
+            )
+            return
+        for i in range(self.tabs.count()):
+            t = self.tabs.widget(i)
+            if isinstance(t, FlowTab) and t.nodes.flow is not None:
+                dirty = False
+                for old_rel, new_rel, _cnt in moved:
+                    if Workspace.rewrite_flow_asset_refs(t.nodes.flow, old_rel, new_rel) > 0:
+                        dirty = True
+                if dirty:
+                    t.nodes.reload()
+        if self.current_tab is not None:
+            self.props.show_node(self.current_tab.nodes.selected_node())
+        self.tree.reload()
+        total_refs = sum(c for _, _, c in moved)
+        self.log(f"已按所属项目归类 {len(moved)} 张旧图片，同步重构 {total_refs} 处引用")
+        QMessageBox.information(
+            self,
+            "归类完成",
+            f"已将 {len(moved)} 张旧图片归类到对应项目子文件夹，并同步重构了 {total_refs} 处引用。",
+        )
+
+    def _rename_asset_prompt(self, old_path: Path) -> None:
+        from PySide6.QtWidgets import QInputDialog
+
+        new_name, ok = QInputDialog.getText(
+            self, "重命名图片（同步重构全部引用）", "新文件名（可省略后缀）：", text=old_path.stem
+        )
+        if not ok or not new_name.strip():
+            return
+        self._rename_asset(old_path, new_name.strip())
+
+    def _show_asset_usage(self, img_path: Path) -> None:
+        if not self.ws or not img_path.is_file():
+            return
+        self.flush_all()
+        assets = self.ws.list_assets()
+        if not assets:
+            return
+        try:
+            start_idx = assets.index(img_path)
+        except ValueError:
+            start_idx = 0
+
+        def _jump(fp: Path, node_id: str) -> None:
+            self.open_flow(fp)
+            if self.current_tab is not None:
+                self.current_tab.nodes.select_node(node_id)
+
+        def _delete(p: Path) -> None:
+            try:
+                p.unlink()
+            except OSError:
+                return
+            self.tree.reload()
+            self.log(f"已删除图片素材：{p.name}")
+
+        dlg = AssetUsageDialog(
+            self.ws,
+            assets,
+            start_index=start_idx,
+            on_jump=_jump,
+            on_rename=self._rename_asset,
+            on_delete=_delete,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _clean_unused_assets(self) -> None:
+        if not self.ws:
+            return
+        self.flush_all()
+        unused = self.ws.find_unused_assets()
+        if not unused:
+            QMessageBox.information(self, "清理无引用图片", "assets 中没有发现未被引用的图片。")
+            return
+        total_kb = sum(p.stat().st_size for p in unused if p.is_file()) / 1024.0
+        preview = "\n".join(f"• {p.name}" for p in unused[:12])
+        if len(unused) > 12:
+            preview += f"\n… 等共 {len(unused)} 张图片"
+        ans = QMessageBox.question(
+            self,
+            "一键删除无引用图片",
+            f"共发现 {len(unused)} 张未被任何 .flow 引用的图片（约 {total_kb:.1f} KB）：\n\n"
+            f"{preview}\n\n确定一键删除这些图片吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        removed = self.ws.delete_unused_assets()
+        self.tree.reload()
+        self.log(f"已一键清理 {len(removed)} 张无引用图片（约 {total_kb:.1f} KB）")
 
     def set_workspace(self, root: Path) -> None:
         self.flush_all()
@@ -542,6 +924,8 @@ class MainWindow(QMainWindow):
         if len(self._tab_vsplit_sizes) == 2 and sum(self._tab_vsplit_sizes) > 0:
             tab.vsplit.setSizes(list(self._tab_vsplit_sizes))
         tab.vsplit.splitterMoved.connect(lambda _p, _i, t=tab: self._remember_tab_vsplit(t))
+        tab.nodes.set_font_size(self._editor_font_size, emit=False)
+        tab.nodes.font_size_changed.connect(self._on_editor_font_size_changed)
         tab.nodes.set_flow(flow)
         tab.history.reset(flow)
         tab._save_timer.timeout.connect(lambda t=tab: self.flush_tab(t))
@@ -579,10 +963,19 @@ class MainWindow(QMainWindow):
         old_r = old_path.resolve()
         new_r = new_path.resolve()
         is_dir = new_r.is_dir()
+        is_top_rename = (
+            is_dir
+            and self.ws is not None
+            and old_path.parent.resolve() == self.ws.root.resolve()
+            and new_path.parent.resolve() == self.ws.root.resolve()
+            and old_path.name != new_path.name
+        )
         for i in range(self.tabs.count()):
             t = self.tabs.widget(i)
             if not isinstance(t, FlowTab):
                 continue
+            if is_top_rename and t.nodes.flow is not None:
+                Workspace.rewrite_flow_asset_prefix(t.nodes.flow, old_path.name, new_path.name)
             tp = t.path.resolve()
             if tp == old_r:
                 updated = new_r
@@ -742,6 +1135,169 @@ class MainWindow(QMainWindow):
         self._apply_snapshot(tab, snap)
         return True
 
+    def _on_editor_font_size_changed(self, size: int) -> None:
+        size = max(9, min(26, int(size)))
+        self._editor_font_size = size
+        if self._persist_ui_layout:
+            self.store.set_editor_font_size(size)
+        for i in range(self.tabs.count()):
+            t = self.tabs.widget(i)
+            if isinstance(t, FlowTab):
+                t.nodes.set_font_size(size, emit=False)
+
+    def ui_font_size(self) -> int:
+        return self._ui_font_size
+
+    def set_ui_font_size(self, size: int, *, persist: bool = True) -> None:
+        """调节整个窗口的界面字号与栏高，不改变编辑区 NodeList 的独立字号。"""
+        clamped = max(9, min(22, int(size)))
+        self._ui_font_size = clamped
+
+        # 全局基础字号（应用到主窗口、文件树、标签栏、属性面板、输出面板、悬浮框）
+        f = self.font()
+        f.setPixelSize(clamped)
+        self.setFont(f)
+        if hasattr(self, "_window_popover"):
+            self._window_popover.setFont(f)
+
+        # 顶栏与左栏工作区栏按字号等比缩放
+        top_h = max(34, int(clamped * 3.25))
+        btn_h = max(24, int(clamped * 2.25))
+        ws_h = max(28, int(clamped * 2.65))
+        self.top_bar.setFixedHeight(top_h)
+        self.top_bar.setStyleSheet(f"""
+            QFrame#TopBar {{
+                background: #f6f7f9;
+                border-bottom: 1px solid #e1e4e8;
+            }}
+            QPushButton#WindowPill {{
+                background: #ffffff;
+                border: 1px solid #d0d7de;
+                border-radius: 6px;
+                padding: 3px 10px;
+                color: #24292f;
+                font-size: {clamped}px;
+                text-align: left;
+            }}
+            QPushButton#WindowPill:hover {{
+                background: #eef2f7;
+                border-color: #9fb3c8;
+            }}
+            QPushButton#TopIconBtn {{
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                color: #374151;
+                font-size: {clamped + 1}px;
+            }}
+            QPushButton#TopIconBtn:hover:enabled {{
+                background: #e5e9f0;
+                border-color: #d0d7de;
+            }}
+            QPushButton#TopIconBtn:disabled {{
+                color: #b0b7c3;
+            }}
+            QPushButton#RunBtn {{
+                background: #2563eb;
+                color: #ffffff;
+                border: none;
+                border-radius: 6px;
+                padding: 3px 12px;
+                font-size: {clamped}px;
+                font-weight: 600;
+            }}
+            QPushButton#RunBtn:hover:enabled {{
+                background: #1d4ed8;
+            }}
+            QPushButton#RunBtn:disabled {{
+                background: #93c5fd;
+            }}
+            QPushButton#StopBtn {{
+                background: #ffffff;
+                color: #dc2626;
+                border: 1px solid #fca5a5;
+                border-radius: 6px;
+                padding: 3px 10px;
+                font-size: {clamped}px;
+            }}
+            QPushButton#StopBtn:hover:enabled {{
+                background: #fef2f2;
+                border-color: #ef4444;
+            }}
+            QPushButton#StopBtn:disabled {{
+                color: #9ca3af;
+                border-color: #e5e7eb;
+                background: #f9fafb;
+            }}
+        """)
+        for b in (self.b_undo, self.b_redo, self.b_hotkeys):
+            b.setFixedSize(btn_h, btn_h)
+        self.b_run.setFixedHeight(btn_h)
+        self.b_stop.setFixedHeight(btn_h)
+
+        self._ws_bar.setFixedHeight(ws_h)
+        self._ws_bar.setStyleSheet(f"""
+            QFrame#WorkspaceBar {{
+                background: #f6f7f9;
+                border: 1px solid #e1e4e8;
+                border-radius: 6px;
+            }}
+            QPushButton#OpenWsBtn {{
+                background: #ffffff;
+                border: 1px solid #d0d7de;
+                border-radius: 4px;
+                padding: 2px 7px;
+                color: #24292f;
+                font-size: {clamped}px;
+            }}
+            QPushButton#OpenWsBtn:hover {{
+                background: #eef2f7;
+                border-color: #9fb3c8;
+            }}
+            QPushButton#WsNameBtn {{
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                padding: 2px 6px;
+                color: #1f2328;
+                font-size: {clamped}px;
+                font-weight: 600;
+                text-align: left;
+            }}
+            QPushButton#WsNameBtn:hover {{
+                background: #e5e9f0;
+            }}
+        """)
+
+        # 文件树、标签栏、属性面板、输出面板同步新字号
+        self.tree.set_font_size(clamped)
+        self.tabs.tabBar().setFont(f)
+        self.props.set_font_size(clamped)
+        self.output.setFont(f)
+        for i in range(self.output.tabs.count()):
+            ot = self.output.tabs.widget(i)
+            if isinstance(ot, OutputTab):
+                ot.set_font_size(clamped)
+
+        # 严格保持所有编辑区 NodeList 的独立字号不变
+        for i in range(self.tabs.count()):
+            t = self.tabs.widget(i)
+            if isinstance(t, FlowTab):
+                t.nodes.set_font_size(self._editor_font_size, emit=False)
+
+        if persist and self._persist_ui_layout:
+            self.store.set_ui_font_size(clamped)
+
+    def zoom_ui(self, delta: int) -> None:
+        prev = self._ui_font_size
+        self.set_ui_font_size(prev + delta, persist=True)
+        if self._ui_font_size != prev:
+            self.log(f"界面字号：{self._ui_font_size}px（Alt+Shift+0 还原）")
+
+    def reset_ui_zoom(self) -> None:
+        self.set_ui_font_size(12, persist=True)
+        self.log("界面字号已还原为默认 12px")
+
     def _on_nodes_changed(self, tab: Optional[FlowTab] = None) -> None:
         t = tab or self.current_tab
         self.commit_edit(t)
@@ -755,6 +1311,12 @@ class MainWindow(QMainWindow):
         from ..model.nodes import Condition
 
         if node.type == N_IF:
+            ei = int(getattr(node, "_ap2_cur_elif", -1) if getattr(node, "_ap2_cur_elif", None) is not None else -1)
+            if 0 <= ei < len(node.elifs):
+                br = node.elifs[ei]
+                if create and (br.cond is None or not isinstance(br.cond, Condition)):
+                    br.cond = Condition(items=[], expr="")
+                return br.cond
             if create and (node.cond is None or not isinstance(node.cond, Condition)):
                 node.cond = Condition(items=[], expr="")
             return node.cond
@@ -799,6 +1361,9 @@ class MainWindow(QMainWindow):
         if node is None:
             view.set_marks()
             return
+        if node.type == N_ACTION and node.action == A_RANDOM_CLICK and node.points:
+            view.set_marks(points=[tuple(p) for p in node.points if len(p) >= 2])
+            return
         if node.type == N_ACTION and node.point:
             view.set_marks(points=[tuple(node.point)])
             return
@@ -814,8 +1379,12 @@ class MainWindow(QMainWindow):
             if item.kind == C_COLOR and item.samples:
                 view.set_marks(color_samples=[(s.x, s.y, s.rgb) for s in item.samples])
                 return
-            if item.kind == C_TEMPLATE and item.search:
-                view.set_marks(rect=tuple(item.search), rect_dashed=True)
+            if item.kind == C_TEMPLATE and (item.search or item.template_rect):
+                view.set_marks(
+                    rect=tuple(item.search) if item.search else None,
+                    rect_dashed=True,
+                    template_rect=tuple(item.template_rect) if item.template_rect else None,
+                )
                 return
         view.set_marks()
 
@@ -867,6 +1436,18 @@ class MainWindow(QMainWindow):
         self.hotkeys.register(
             HotkeySpec("toggle_max", "放大画面", ("F11",)),
             self.toggle_screen_max,
+        )
+        self.hotkeys.register(
+            HotkeySpec("ui_zoom_in", "放大界面", ("Alt+Shift++", "Alt+Shift+=")),
+            lambda: self.zoom_ui(1),
+        )
+        self.hotkeys.register(
+            HotkeySpec("ui_zoom_out", "缩小界面", ("Alt+Shift+-", "Alt+Shift+_")),
+            lambda: self.zoom_ui(-1),
+        )
+        self.hotkeys.register(
+            HotkeySpec("ui_zoom_reset", "还原界面大小", ("Alt+Shift+0", "Alt+Shift+)")),
+            self.reset_ui_zoom,
         )
         self.hotkeys.bindings_changed.connect(self._sync_hotkey_tooltips)
         self._sync_hotkey_tooltips()
@@ -948,6 +1529,13 @@ class MainWindow(QMainWindow):
         if n.type != N_ACTION:
             self.log(f"点选 ({x},{y})：当前节点类型不支持点选坐标")
             return
+        if n.action == A_RANDOM_CLICK:
+            n.points.append([x, y])
+            self.commit_edit(tab, rebuild_tree=True, selected_id=n.id)
+            self.props.show_node(n)
+            self._sync_tab_marks(tab, n)
+            self.log(f"已添加随机点击位置 #{len(n.points)}：({x},{y})")
+            return
         if n.point is not None and list(n.point) != [x, y]:
             if not self._confirm_screen_change(
                 "确认更改位置",
@@ -965,6 +1553,7 @@ class MainWindow(QMainWindow):
         """属性面板点了「框选 → 写入 项N」：记下目标项，切到框选模式。"""
         self._rect_target = (id(n), item_name, "item")
         if self.current_tab:
+            self.current_tab.screen.view.set_drag_style("#f59e0b", dashed=False)
             self.current_tab.screen.set_mode_silent("rect")
         cond = self._active_condition(n)
         label = cond.item(item_name).name if (cond and cond.item(item_name)) else item_name
@@ -974,6 +1563,7 @@ class MainWindow(QMainWindow):
         """属性面板点了「在画面上框选搜索范围」：仅更新该项的搜索区域，不替换模板图。"""
         self._rect_target = (id(n), item_name, "search")
         if self.current_tab:
+            self.current_tab.screen.view.set_drag_style("#06b6d4", dashed=True)
             self.current_tab.screen.set_mode_silent("rect")
         cond = self._active_condition(n)
         label = cond.item(item_name).name if (cond and cond.item(item_name)) else item_name
@@ -1110,10 +1700,15 @@ class MainWindow(QMainWindow):
 
         crop = frame.image[y0:y1, x0:x1]
         self.ws.ensure()
-        asset_name = f"{new_id()}.png"
+        group = self.ws.project_group_for(tab.path)
+        fname = f"{new_id()}.png"
+        asset_name = f"{group}/{fname}" if group else fname
         dest = self.ws.asset_path(asset_name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            ok = cv2.imwrite(str(dest), crop)
+            ok, buf = cv2.imencode(".png", crop)
+            if ok:
+                dest.write_bytes(buf.tobytes())
         except Exception as e:
             self.log(f"写模板失败：{e!r}")
             return False
@@ -1129,7 +1724,9 @@ class MainWindow(QMainWindow):
         sx, sy = frame.from_pixel(sx_px, sy_px)
 
         item.template = asset_name
+        item.template_rect = [x, y, x1 - x0, y1 - y0]
         item.search = [sx, sy, sw, sh]
+        self.tree.reload()
         self.log(
             f"已设图片条件：{item.name} 模板 {asset_name}（{x1 - x0}x{y1 - y0}），"
             f"搜索区 {sw}x{sh}，阈值 {item.threshold}"
@@ -1162,7 +1759,7 @@ class MainWindow(QMainWindow):
                 self.log("已取消替换模板图片")
                 return
         try:
-            name = self.ws.import_asset(Path(path))
+            name = self.ws.import_asset(Path(path), flow_path=tab.path)
         except Exception as e:
             QMessageBox.warning(self, "导入失败", repr(e))
             return
@@ -1170,6 +1767,7 @@ class MainWindow(QMainWindow):
         item.kind = C_TEMPLATE
         item.template = name
         item.search = None
+        self.tree.reload()
         self.commit_edit(tab, rebuild_tree=True, selected_id=n.id)
         self.props.show_node(n)
         self.log(f"模板已导入 assets/{name} → {item.name}")
@@ -1451,7 +2049,7 @@ class MainWindow(QMainWindow):
                 if isinstance(t, FlowTab):
                     self._saved_tab_vsplit[id(t)] = list(t.vsplit.sizes())
 
-            self.tree.hide()
+            self.left_pane.hide()
             self.props.hide()
             self.output.hide()
             self._output_bar.hide()
@@ -1471,7 +2069,7 @@ class MainWindow(QMainWindow):
             # 布局稳定后再适应窗口
             QTimer.singleShot(0, self._fit_current_screen)
         else:
-            self.tree.show()
+            self.left_pane.show()
             self.props.show()
             if self._saved_log_visible:
                 self.output.show()

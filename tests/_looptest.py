@@ -11,15 +11,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
 
 ensure_dpi_aware()
 
 import numpy as np  # noqa: E402
 
-from AutoProject.core.capture import Frame  # noqa: E402
-from AutoProject.core.engine import Engine, RunError, _Ctx  # noqa: E402
-from AutoProject.model.nodes import (  # noqa: E402
+from AutoFlow.core.capture import Frame  # noqa: E402
+from AutoFlow.core.engine import Engine, RunError, _Ctx  # noqa: E402
+from AutoFlow.model.nodes import (  # noqa: E402
     A_WAIT,
     C_VAR,
     L_TIMES,
@@ -31,7 +31,7 @@ from AutoProject.model.nodes import (  # noqa: E402
     Condition,
     Node,
 )
-from AutoProject.model.workspace import Workspace  # noqa: E402
+from AutoFlow.model.workspace import Workspace  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
 
@@ -60,7 +60,7 @@ def var_cond(name, op, v):
 def run(nodes, variables=None):
     """执行节点列表，返回 (错误, 日志, 抓帧次数)。"""
     evs = []
-    ws = Workspace(root=pathlib.Path("AutoProject/AutoData"))
+    ws = Workspace(root=pathlib.Path("AutoFlow/AutoData"))
     e = Engine(ws, hook=evs.append)
     g = FakeGrabber()
     e._grabber = g

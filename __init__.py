@@ -1,4 +1,4 @@
-"""AutoProject 2.0
+"""AutoFlow 2.0
 
 分层：
     core/     引擎：窗口、截图、判定、OCR、执行。不含 Qt。

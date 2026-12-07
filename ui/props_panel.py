@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import ast
+import keyword
 from pathlib import Path
 import re
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPixmap, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -21,9 +23,11 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QHBoxLayout,
     QScrollArea,
@@ -45,6 +49,7 @@ from ..model.nodes import (
     A_CLICK,
     A_LONGPRESS,
     A_WAIT,
+    A_RANDOM_CLICK,
     C_COLOR,
     C_TEMPLATE,
     C_VAR,
@@ -62,10 +67,368 @@ from ..model.nodes import (
     N_RETURN,
     N_CHECK,
     N_PRINT,
+    N_PYTHON,
     CondItem,
     Condition,
     Node,
 )
+
+# 与编辑区 NodeList 一致的节点大类配色：(边框色, 淡背景色, 标题强调色)
+_PROP_COLORS: dict[str, tuple[str, str, str]] = {
+    N_IF: ("#f59e0b", "#fffbeb", "#b45309"),
+    N_LOOP: ("#8b5cf6", "#f5f3ff", "#6d28d9"),
+    N_CHECK: ("#06b6d4", "#ecfeff", "#0e7490"),
+    N_ACTION: ("#3b82f6", "#eff6ff", "#1d4ed8"),
+    N_CALL: ("#6366f1", "#eef2ff", "#4338ca"),
+    N_SET: ("#10b981", "#ecfdf5", "#047857"),
+    N_READ: ("#10b981", "#ecfdf5", "#047857"),
+    N_PRINT: ("#10b981", "#ecfdf5", "#047857"),
+    N_PYTHON: ("#0284c7", "#f0f9ff", "#0369a1"),
+    N_RETURN: ("#f43f5e", "#fff1f2", "#be123c"),
+    N_BREAK: ("#f97316", "#fff7ed", "#c2410c"),
+    N_STOP: ("#ef4444", "#fef2f2", "#b91c1c"),
+}
+
+
+class _FlowLayout(QLayout):
+    """自动换行的横向流式布局，用于横向彩色标签行。"""
+
+    def __init__(self, parent=None, margin: int = 0, hspacing: int = 4, vspacing: int = 4) -> None:
+        super().__init__(parent)
+        self._items: list = []
+        self._hspacing = hspacing
+        self._vspacing = vspacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def addItem(self, item) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int):
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientations(Qt.Orientation(0))
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h = eff.x(), eff.y(), 0
+        for item in self._items:
+            sz = item.sizeHint()
+            next_x = x + sz.width() + self._hspacing
+            if next_x - self._hspacing > eff.right() and line_h > 0:
+                x = eff.x()
+                y += line_h + self._vspacing
+                next_x = x + sz.width() + self._hspacing
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), sz))
+            x = next_x
+            line_h = max(line_h, sz.height())
+        return y + line_h - rect.y() + m.bottom()
+
+
+class _SectionCard(QFrame):
+    """带颜色边框、淡色背景、左侧色条与短缩进的分级卡片容器。"""
+
+    def __init__(
+        self,
+        title: str,
+        border_hex: str,
+        fill_hex: str,
+        title_hex: str,
+        *,
+        indent: int = 0,
+        font_px: int = 12,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("PropCard")
+        self.setStyleSheet(
+            f"QFrame#PropCard {{"
+            f"  background: {fill_hex};"
+            f"  border: 1px solid {border_hex};"
+            f"  border-left: 3px solid {border_hex};"
+            f"  border-radius: 6px;"
+            f"}}"
+        )
+        self.vbox = QVBoxLayout(self)
+        self.vbox.setContentsMargins(8 + indent, 6, 8, 8)
+        self.vbox.setSpacing(6)
+
+        if title:
+            lbl = QLabel(title)
+            hdr_px = max(9, font_px - 1)
+            lbl.setStyleSheet(
+                f"color: {title_hex}; font-size: {hdr_px}px; font-weight: 700; background: transparent;"
+            )
+            self.vbox.addWidget(lbl)
+
+    def make_form(self) -> QFormLayout:
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(5)
+        self.vbox.addLayout(form)
+        return form
+
+
+def _make_pill(
+    text: str,
+    *,
+    active: bool,
+    accent_hex: str,
+    fill_hex: str,
+    tooltip: str = "",
+    font_px: int = 12,
+) -> QPushButton:
+    """横向彩色胶囊标签按钮。"""
+    btn = QPushButton(text)
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.setFocusPolicy(Qt.NoFocus)
+    if tooltip:
+        btn.setToolTip(tooltip)
+    if active:
+        btn.setStyleSheet(
+            f"QPushButton {{"
+            f"  background: {accent_hex};"
+            f"  color: #ffffff;"
+            f"  border: 1px solid {accent_hex};"
+            f"  border-radius: 11px;"
+            f"  padding: 2px 10px;"
+            f"  font-size: {font_px}px;"
+            f"  font-weight: 600;"
+            f"}}"
+        )
+    else:
+        btn.setStyleSheet(
+            f"QPushButton {{"
+            f"  background: {fill_hex};"
+            f"  color: #334155;"
+            f"  border: 1px solid {accent_hex};"
+            f"  border-radius: 11px;"
+            f"  padding: 2px 10px;"
+            f"  font-size: {font_px}px;"
+            f"}}"
+            f"QPushButton:hover {{"
+            f"  background: #ffffff;"
+            f"}}"
+        )
+    return btn
+
+
+def _make_tool_chip(text: str, tooltip: str = "", font_px: int = 12) -> QPushButton:
+    """标签栏旁边的紧凑操作小按钮（＋ / ← / → / 删除）。"""
+    btn = QPushButton(text)
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.setFocusPolicy(Qt.NoFocus)
+    if tooltip:
+        btn.setToolTip(tooltip)
+    btn.setStyleSheet(
+        f"QPushButton {{"
+        f"  background: #ffffff;"
+        f"  color: #334155;"
+        f"  border: 1px solid #cbd5e1;"
+        f"  border-radius: 5px;"
+        f"  padding: 2px 7px;"
+        f"  font-size: {font_px}px;"
+        f"}}"
+        "QPushButton:hover:enabled {"
+        "  background: #f1f5f9;"
+        "  border-color: #94a3b8;"
+        "}"
+        "QPushButton:disabled {"
+        "  color: #cbd5e1;"
+        "  border-color: #e2e8f0;"
+        "}"
+    )
+    return btn
+
+
+def _make_badge(
+    text: str,
+    border_hex: str = "#cbd5e1",
+    fill_hex: str = "#ffffff",
+    font_px: int = 12,
+) -> QLabel:
+    lbl = QLabel(text)
+    bpx = max(9, font_px - 1)
+    lbl.setStyleSheet(
+        f"background: {fill_hex}; color: #475569; border: 1px solid {border_hex}; "
+        f"border-radius: 9px; padding: 1px 8px; font-size: {bpx}px;"
+    )
+    return lbl
+
+
+class _PythonHighlighter(QSyntaxHighlighter):
+    """轻量 Python 语法高亮（关键字 / 内置函数 / 字符串 / 数字 / 注释）。"""
+
+    _BUILTINS = (
+        "print", "len", "range", "int", "float", "str", "bool", "list", "dict", "tuple", "set",
+        "min", "max", "sum", "abs", "round", "enumerate", "zip", "sorted", "reversed",
+        "click", "long_press", "wait", "grab", "fail", "break_loop", "return_flow", "g",
+    )
+
+    def __init__(self, doc) -> None:
+        super().__init__(doc)
+        self._rules: list[tuple[re.Pattern, QTextCharFormat]] = []
+
+        def _fmt(color: str, bold: bool = False, italic: bool = False) -> QTextCharFormat:
+            f = QTextCharFormat()
+            f.setForeground(QColor(color))
+            if bold:
+                f.setFontWeight(QFont.Bold)
+            if italic:
+                f.setFontItalic(True)
+            return f
+
+        kw_pat = r"\b(?:" + "|".join(re.escape(k) for k in keyword.kwlist) + r")\b"
+        self._rules.append((re.compile(kw_pat), _fmt("#7c3aed", bold=True)))
+
+        bi_pat = r"\b(?:" + "|".join(self._BUILTINS) + r")\b"
+        self._rules.append((re.compile(bi_pat), _fmt("#0284c7")))
+
+        self._rules.append((re.compile(r"\b\d+(?:\.\d+)?\b"), _fmt("#d97706")))
+        self._rules.append((re.compile(r"(?:[rfubRFUB]{0,2})'(?:\\.|[^'\\])*'"), _fmt("#059669")))
+        self._rules.append((re.compile(r'(?:[rfubRFUB]{0,2})"(?:\\.|[^"\\])*"'), _fmt("#059669")))
+        self._rules.append((re.compile(r"#[^\n]*"), _fmt("#64748b", italic=True)))
+
+    def highlightBlock(self, text: str) -> None:
+        for pat, fmt in self._rules:
+            for m in pat.finditer(text):
+                self.setFormat(m.start(), m.end() - m.start(), fmt)
+
+
+class _PythonCodeEdit(QPlainTextEdit):
+    """支持语法高亮、Tab 转 4 空格、Shift+Tab 反缩进与回车自动缩进的代码框。"""
+
+    def __init__(self, code: str = "", font_px: int = 12, parent=None) -> None:
+        super().__init__(code, parent)
+        self.setPlaceholderText("# 在此编写 Python 代码，直接读写流程变量与 g.全局变量\n# 示例：t0 = time.monotonic()")
+        self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.setStyleSheet(
+            f"QPlainTextEdit {{"
+            f"  font-family: Consolas, 'Cascadia Code', 'Microsoft YaHei UI', monospace;"
+            f"  font-size: {font_px}px;"
+            f"  background: #ffffff;"
+            f"  color: #1e293b;"
+            f"  border: 1px solid #cbd5e1;"
+            f"  border-radius: 5px;"
+            f"  padding: 4px;"
+            f"}}"
+            "QPlainTextEdit:focus { border: 1.5px solid #0284c7; }"
+        )
+        self._hl = _PythonHighlighter(self.document())
+
+    def keyPressEvent(self, ev) -> None:
+        if ev.key() == Qt.Key_Tab and not (ev.modifiers() & Qt.ControlModifier):
+            self.insertPlainText("    ")
+            ev.accept()
+            return
+        if ev.key() == Qt.Key_Backtab:
+            cur = self.textCursor()
+            cur.movePosition(cur.MoveOperation.StartOfLine)
+            line_txt = cur.block().text()
+            spaces = min(4, len(line_txt) - len(line_txt.lstrip(" ")))
+            if spaces > 0:
+                for _ in range(spaces):
+                    cur.deleteChar()
+            ev.accept()
+            return
+        if ev.key() in (Qt.Key_Return, Qt.Key_Enter) and not (ev.modifiers() & Qt.ControlModifier):
+            cur = self.textCursor()
+            line_txt = cur.block().text()
+            indent = line_txt[: len(line_txt) - len(line_txt.lstrip(" \t"))]
+            stripped = line_txt.rstrip()
+            if stripped.endswith(":"):
+                indent += "    "
+            super().keyPressEvent(ev)
+            self.insertPlainText(indent)
+            return
+        super().keyPressEvent(ev)
+
+
+def _check_python_syntax(code: str) -> tuple[bool, str]:
+    src = (code or "").strip()
+    if not src:
+        return True, "（空代码块）"
+    try:
+        ast.parse(code, mode="exec")
+        return True, "✓ 语法正常"
+    except SyntaxError as e:
+        ln = e.lineno or 1
+        return False, f"✗ 第 {ln} 行语法错误：{e.msg}"
+
+
+class _PythonEditorDialog(QDialog):
+    """放大编辑 Python 代码块的独立弹窗。"""
+
+    def __init__(self, code: str, font_px: int = 13, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Python 代码块编辑")
+        self.resize(760, 520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(6)
+
+        self.editor = _PythonCodeEdit(code, font_px=max(12, font_px + 1))
+        lay.addWidget(self.editor, 1)
+
+        self.status_lbl = QLabel()
+        lay.addWidget(self.status_lbl)
+
+        def _sync_status() -> None:
+            ok, msg = _check_python_syntax(self.editor.toPlainText())
+            color = "#059669" if ok else "#dc2626"
+            self.status_lbl.setText(msg)
+            self.status_lbl.setStyleSheet(f"color: {color}; font-size: 12px;")
+
+        self.editor.textChanged.connect(_sync_status)
+        _sync_status()
+
+        bar = QHBoxLayout()
+        tip = QLabel("可用：局部流程变量 / g.全局变量 / print() / click(x,y) / wait(s) / grab() / fail() / break_loop() / return_flow()")
+        tip.setStyleSheet("color: #64748b; font-size: 11px;")
+        tip.setWordWrap(True)
+        bar.addWidget(tip, 1)
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        b_ok = QPushButton("确定")
+        b_ok.setDefault(True)
+        b_ok.clicked.connect(self.accept)
+        bar.addWidget(b_cancel)
+        bar.addWidget(b_ok)
+        lay.addLayout(bar)
+
+    def code_text(self) -> str:
+        return self.editor.toPlainText()
 
 
 class _NoAccidentalWheelFilter(QObject):
@@ -325,11 +688,12 @@ class PropsPanel(QWidget):
         self._cond_items_ref: Optional[list[CondItem]] = None
         self._note_edit: Optional[QLineEdit] = None
         self._case_note_edit: Optional[QLineEdit] = None
+        self._font_size: int = 12
         self.last_coalesce_key: Optional[str] = None
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(4, 4, 4, 4)
         self._title = QLabel("未选中节点")
-        self._title.setStyleSheet("font-weight:600; padding:4px;")
+        self._title.setStyleSheet("font-weight:600; padding:4px; font-size:13px;")
         self._layout.addWidget(self._title)
 
         self._wheel_guard = _NoAccidentalWheelFilter(self)
@@ -342,6 +706,19 @@ class PropsPanel(QWidget):
         self._body_layout.setContentsMargins(0, 0, 4, 0)
         self._scroll.setWidget(self._body)
         self._layout.addWidget(self._scroll, 1)
+
+    def set_font_size(self, px: int) -> None:
+        px = max(9, min(22, int(px)))
+        self._font_size = px
+        f = self.font()
+        f.setPixelSize(px)
+        self.setFont(f)
+        self._title.setStyleSheet(f"font-weight:600; padding:4px; font-size:{px + 1}px;")
+        self._body.setStyleSheet(
+            f"QLabel, QCheckBox, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QPushButton "
+            f"{{ font-size: {px}px; }}"
+        )
+        self._rebuild()
 
     def set_workspace(self, ws) -> None:
         self._ws = ws
@@ -395,6 +772,7 @@ class PropsPanel(QWidget):
             N_RETURN: "返回结果",
             N_CHECK: "检测",
             N_PRINT: "打印",
+            N_PYTHON: "Python 代码",
         }.get(n.type, n.type)
 
     def sync_note(self, n: Optional[Node]) -> None:
@@ -449,12 +827,21 @@ class PropsPanel(QWidget):
             self._body_layout.addWidget(tip)
             return
 
-        form = QFormLayout()
+        wrap = QWidget()
+        wrap_lay = QVBoxLayout(wrap)
+        wrap_lay.setContentsMargins(4, 2, 4, 6)
+        wrap_lay.setSpacing(8)
+
+        # ---- 卡片 1：基础设置（启用 + 失败行为合并同行，备注单行） ----
+        px = self._font_size
+        base_card = _SectionCard("基础设置", "#cbd5e1", "#f8fafc", "#475569", font_px=px)
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
 
         chk = QCheckBox("启用")
         chk.setChecked(n.enabled)
         chk.stateChanged.connect(lambda _=0: self._set("enabled", chk.isChecked()))
-        form.addRow("", chk)
 
         cb_fail = QComboBox()
         cb_fail.addItem("失败则返回失败（子流）", "return_false")
@@ -473,13 +860,28 @@ class PropsPanel(QWidget):
                 self._rebuild()
 
         cb_fail.currentIndexChanged.connect(_on_fail_changed)
-        form.addRow("失败行为", cb_fail)
+        top_row.addWidget(chk, 0)
+        top_row.addWidget(cb_fail, 1)
+        base_card.vbox.addLayout(top_row)
 
+        note_row = QHBoxLayout()
+        note_row.setContentsMargins(0, 0, 0, 0)
+        note_row.setSpacing(6)
+        lbl_note = QLabel("备注")
+        lbl_note.setStyleSheet("color: #64748b; background: transparent;")
         ed_note = QLineEdit(n.note)
         ed_note.setPlaceholderText("可选，写明这一步的作用")
         ed_note.editingFinished.connect(lambda e=ed_note: self._set("note", e.text().strip()))
         self._note_edit = ed_note
-        form.addRow("备注", ed_note)
+        note_row.addWidget(lbl_note, 0)
+        note_row.addWidget(ed_note, 1)
+        base_card.vbox.addLayout(note_row)
+        wrap_lay.addWidget(base_card)
+
+        # ---- 卡片 2：节点主参数卡片（按功能大类上色边框） ----
+        b_hex, f_hex, t_hex = _PROP_COLORS.get(n.type, ("#94a3b8", "#f8fafc", "#334155"))
+        main_card = _SectionCard(f"{self._header(n)}参数", b_hex, f_hex, t_hex, font_px=px)
+        form = main_card.make_form()
 
         if n.type == N_ACTION:
             self._build_action(n, form)
@@ -501,11 +903,13 @@ class PropsPanel(QWidget):
             self._build_return(n, form)
         elif n.type == N_PRINT:
             self._build_print(n, form)
+        elif n.type == N_PYTHON:
+            self._build_python(n, form)
         elif n.type == N_STOP:
             form.addRow("", QLabel("执行到这里时，整个流程停止（等你接手）"))
 
-        wrap = QWidget()
-        wrap.setLayout(form)
+        wrap_lay.addWidget(main_card)
+
         # 给所有下拉框/数值框装上防误滚过滤，并允许窄面板下正常收缩不出现横向裁剪
         for w in wrap.findChildren(QComboBox) + wrap.findChildren(QAbstractSpinBox):
             w.setFocusPolicy(Qt.StrongFocus)
@@ -521,13 +925,120 @@ class PropsPanel(QWidget):
     # ---------------- 各类节点 ----------------
     def _build_action(self, n: Node, form: QFormLayout) -> None:
         cb = QComboBox()
-        for v, t in ((A_CLICK, "点击"), (A_LONGPRESS, "长按"), (A_WAIT, "等待")):
+        for v, t in (
+            (A_CLICK, "点击"),
+            (A_LONGPRESS, "长按"),
+            (A_RANDOM_CLICK, "随机点击"),
+            (A_WAIT, "等待"),
+        ):
             cb.addItem(t, v)
         cb.setCurrentIndex(max(0, cb.findData(n.action)))
         cb.currentIndexChanged.connect(
             lambda _=0: (self._set("action", cb.currentData()), self._rebuild())
         )
         form.addRow("动作", cb)
+
+        if n.action == A_RANDOM_CLICK:
+            src_mode = getattr(n, "_ap2_rand_mode", "")
+            if (n.point_expr or "").strip():
+                src_mode = "expr"
+            elif not src_mode:
+                src_mode = "fixed"
+
+            cb_src = QComboBox()
+            cb_src.addItem("固定位置列表（画面点选）", "fixed")
+            cb_src.addItem("变量 / 表达式列表", "expr")
+            cb_src.setCurrentIndex(1 if src_mode == "expr" else 0)
+
+            def _on_rand_src(_=0) -> None:
+                m = cb_src.currentData()
+                n._ap2_rand_mode = m
+                if m == "fixed":
+                    n.point_expr = ""
+                self._emit_changed()
+                self._rebuild()
+
+            cb_src.currentIndexChanged.connect(_on_rand_src)
+            form.addRow("候选来源", cb_src)
+
+            if src_mode == "expr":
+                vp_pts = _VarPickerRow(
+                    self,
+                    n.point_expr,
+                    mode="expr",
+                    placeholder="坐标列表变量或表达式，如 pts 或 [(100,200),(300,400)]",
+                )
+                vp_pts.committed.connect(lambda txt: self._set("point_expr", txt))
+                form.addRow("坐标列表", vp_pts)
+            else:
+                pts_card = _SectionCard(
+                    f"候选位置（共 {len(n.points)} 个，在画面上点击即可追加）",
+                    "#93c5fd",
+                    "#ffffff",
+                    "#1d4ed8",
+                    indent=4,
+                    font_px=self._font_size,
+                )
+                if not n.points:
+                    empty_lbl = QLabel("还没有候选位置，点击下方按钮后在画面上连续点选即可添加。")
+                    empty_lbl.setWordWrap(True)
+                    empty_lbl.setStyleSheet(
+                        f"color: #64748b; font-size: {max(9, self._font_size - 1)}px; background: transparent;"
+                    )
+                    pts_card.vbox.addWidget(empty_lbl)
+                else:
+                    fl = _FlowLayout(margin=0, hspacing=5, vspacing=4)
+                    for idx, pt in enumerate(n.points):
+                        chip = _make_tool_chip(
+                            f"#{idx + 1} ({pt[0]},{pt[1]}) ×",
+                            f"点击删除候选位置 #{idx + 1}",
+                            font_px=self._font_size,
+                        )
+
+                        def _del_pt(_=0, i=idx) -> None:
+                            if 0 <= i < len(n.points):
+                                n.points.pop(i)
+                                self._emit_changed()
+                                self._rebuild()
+                                self.item_selected.emit()
+
+                        chip.clicked.connect(_del_pt)
+                        fl.addWidget(chip)
+                    pts_card.vbox.addLayout(fl)
+
+                btn_row = QHBoxLayout()
+                btn_row.setSpacing(6)
+                b_pick = QPushButton("在画面上点选添加位置")
+                b_pick.clicked.connect(lambda: self.pick_point_requested.emit(n))
+                b_clear = _make_tool_chip("清空", "清空全部候选位置", font_px=self._font_size)
+                b_clear.setEnabled(bool(n.points))
+
+                def _clear_pts() -> None:
+                    n.points.clear()
+                    self._emit_changed()
+                    self._rebuild()
+                    self.item_selected.emit()
+
+                b_clear.clicked.connect(_clear_pts)
+                btn_row.addWidget(b_pick, 1)
+                btn_row.addWidget(b_clear)
+                pts_card.vbox.addLayout(btn_row)
+                form.addRow(pts_card)
+
+            sp_j = QSpinBox()
+            sp_j.setRange(0, 100)
+            sp_j.setValue(max(0, int(n.jitter or 0)))
+            sp_j.setToolTip("在选中的候选坐标基础上，X/Y 各自随机偏移 [-jitter, +jitter] 像素")
+            sp_j.valueChanged.connect(lambda v: self._set("jitter", v))
+            form.addRow("随机微偏移(±px)", sp_j)
+
+            sp_d = QDoubleSpinBox()
+            sp_d.setRange(0.0, 2.0)
+            sp_d.setSingleStep(0.05)
+            sp_d.setValue(n.duration)
+            sp_d.valueChanged.connect(lambda v: self._set("duration", v))
+            form.addRow("移动耗时(s)", sp_d)
+            return
 
         if n.action in (A_CLICK, A_LONGPRESS):
             # 位置来源：固定坐标 / 上次检测命中 / 变量或表达式坐标
@@ -666,10 +1177,119 @@ class PropsPanel(QWidget):
         form.addRow("失败出口", QLabel(f"{len(n.otherwise)} 个节点"))
         form.addRow("", QLabel("两个出口都在左侧节点树里编辑（▸ 成功 / ▸ 失败）"))
 
+    def _cur_elif_index(self, n: Node) -> int:
+        """-1 表示主 if 条件；0..len(elifs)-1 表示第 i 个 elif 分支。"""
+        idx = int(getattr(n, "_ap2_cur_elif", -1) if getattr(n, "_ap2_cur_elif", None) is not None else -1)
+        if idx >= len(n.elifs):
+            idx = len(n.elifs) - 1
+        if idx < -1:
+            idx = -1
+        n._ap2_cur_elif = idx
+        return idx
+
+    def _on_if_branch_row(self, n: Node, row: int) -> None:
+        # row 0 -> if (-1), row 1..k -> elif 0..k-1
+        n._ap2_cur_elif = row - 1
+        self._rebuild()
+        self.item_selected.emit()
+
+    def _add_elif(self, n: Node) -> None:
+        n.add_elif()
+        n._ap2_cur_elif = len(n.elifs) - 1
+        self._emit_changed()
+        self._rebuild()
+
+    def _del_elif(self, n: Node) -> None:
+        ei = self._cur_elif_index(n)
+        if not (0 <= ei < len(n.elifs)):
+            return
+        n.elifs.pop(ei)
+        n._ap2_cur_elif = min(ei, len(n.elifs) - 1) if n.elifs else -1
+        self._emit_changed()
+        self._rebuild()
+
+    def _move_elif(self, n: Node, delta: int) -> None:
+        ei = self._cur_elif_index(n)
+        j = ei + delta
+        if 0 <= ei < len(n.elifs) and 0 <= j < len(n.elifs):
+            n.elifs[ei], n.elifs[j] = n.elifs[j], n.elifs[ei]
+            n._ap2_cur_elif = j
+            self._emit_changed()
+            self._rebuild()
+
     def _build_if(self, n: Node, form: QFormLayout) -> None:
-        self._build_cond_editor(n, form)
-        form.addRow("then", QLabel(f"{len(n.then)} 个节点"))
-        form.addRow("else", QLabel(f"{len(n.otherwise)} 个节点"))
+        ei = self._cur_elif_index(n)
+
+        # ---- 横向彩色分支标签（if + elif 1..N）----
+        px = self._font_size
+        pill_box = QWidget()
+        pill_box.setStyleSheet("background: transparent;")
+        fl = _FlowLayout(pill_box, margin=0, hspacing=5, vspacing=4)
+
+        b_if = _make_pill(
+            f"if ({len(n.then)})",
+            active=(ei == -1),
+            accent_hex="#f59e0b",
+            fill_hex="#fef3c7",
+            tooltip=f"主 if 条件（then 分支 {len(n.then)} 个节点）",
+            font_px=px,
+        )
+        b_if.clicked.connect(lambda: self._on_if_branch_row(n, 0))
+        fl.addWidget(b_if)
+
+        for idx, br in enumerate(n.elifs):
+            tip = f"elif {idx + 1}（{len(br.body)} 个节点）" + (f"\n备注: {br.note}" if br.note else "")
+            b_el = _make_pill(
+                f"elif {idx + 1} ({len(br.body)})",
+                active=(ei == idx),
+                accent_hex="#d97706",
+                fill_hex="#ffedd5",
+                tooltip=tip,
+                font_px=px,
+            )
+            b_el.clicked.connect(lambda _=0, r=idx + 1: self._on_if_branch_row(n, r))
+            fl.addWidget(b_el)
+
+        b_add = _make_tool_chip("＋elif", "添加一个新的 elif 条件分支", font_px=px)
+        b_add.clicked.connect(lambda: self._add_elif(n))
+        fl.addWidget(b_add)
+
+        if ei >= 0:
+            b_up = _make_tool_chip("←", "把当前 elif 前移", font_px=px)
+            b_dn = _make_tool_chip("→", "把当前 elif 后移", font_px=px)
+            b_del = _make_tool_chip("删除", "删除当前 elif 分支", font_px=px)
+            b_up.setEnabled(ei > 0)
+            b_dn.setEnabled(0 <= ei < len(n.elifs) - 1)
+            b_up.clicked.connect(lambda: self._move_elif(n, -1))
+            b_dn.clicked.connect(lambda: self._move_elif(n, 1))
+            b_del.clicked.connect(lambda: self._del_elif(n))
+            for b in (b_up, b_dn, b_del):
+                fl.addWidget(b)
+
+        form.addRow(pill_box)
+
+        if 0 <= ei < len(n.elifs):
+            br = n.elifs[ei]
+            if br.cond is None:
+                br.cond = Condition(items=[CondItem(name="项1", kind=C_TEMPLATE)], expr="")
+            en = QLineEdit(br.note)
+            en.setPlaceholderText("可选，写明此 elif 分支的作用")
+            en.textChanged.connect(lambda t, b=br: (setattr(b, "note", t), self._emit_changed()))
+            form.addRow(f"elif {ei + 1} 备注", en)
+            self._build_cond_editor_for(n, br.cond, form, f"elif_{ei}")
+        else:
+            self._build_cond_editor(n, form)
+
+        # 底部一行紧凑徽章摘要
+        badges = QHBoxLayout()
+        badges.setContentsMargins(0, 2, 0, 0)
+        badges.setSpacing(6)
+        badges.addWidget(_make_badge(f"then {len(n.then)}", "#fcd34d", "#fffbeb", font_px=px))
+        if n.elifs:
+            badges.addWidget(_make_badge(f"elif {len(n.elifs)}", "#fdba74", "#fff7ed", font_px=px))
+        badges.addWidget(_make_badge(f"else {len(n.otherwise)}", "#cbd5e1", "#ffffff", font_px=px))
+        badges.addStretch(1)
+        form.addRow(badges)
 
     # ---------------- 条件编辑器（项列表 + 表达式） ----------------
     def _ensure_cond(self, n: Node) -> Condition:
@@ -684,61 +1304,92 @@ class PropsPanel(QWidget):
         self._active_cond = self._ensure_cond(n)
         self._build_cond_editor_for(n, self._active_cond, form, "cond")
 
+    def _select_cond_item(self, n: Node, name: str) -> None:
+        if name == self._cur_item_name(n):
+            return
+        self._set_cur_item(n, name)
+        self._rebuild()
+        self.item_selected.emit()
+
     def _build_cond_editor_for(self, n: Node, cond, form: QFormLayout, slot: str) -> None:
-        """渲染指定的 Condition 对象。slot 标记它属于节点的哪个字段。"""
+        """渲染指定的 Condition 对象（内层短缩进彩色卡片 + 横向胶囊项标签）。"""
         self._active_cond = cond
         if not cond.items:
             cond.add_item(C_TEMPLATE)
-
-        # ---- 项列表 ----
-        lb = QListWidget()
-        lb.setFixedHeight(min(96, max(44, len(cond.items) * 24 + 8)))
-        for it in cond.items:
-            lb.addItem(f"{it.name}   {it.summary()}")
-        self._cond_list_widget = lb
         self._cond_items_ref = cond.items
+
         cur = self._cur_item_name(n)
         names = [it.name for it in cond.items]
-        if cur in names:
-            lb.setCurrentRow(names.index(cur))
-        elif names:
-            lb.setCurrentRow(0)
-            self._set_cur_item(n, names[0])
-        lb.currentRowChanged.connect(lambda r: self._on_item_row(n, lb, r))
-        form.addRow("项", lb)
+        if cur not in names and names:
+            cur = names[0]
+            self._set_cur_item(n, cur)
 
-        row = QHBoxLayout()
-        b_add = QPushButton("＋项")
-        b_del = QPushButton("删除")
-        b_up = QPushButton("↑")
-        b_dn = QPushButton("↓")
+        # ---- 内层短缩进「条件项」彩色卡片 ----
+        px = self._font_size
+        cond_card = _SectionCard("条件项", "#93c5fd", "#ffffff", "#1d4ed8", indent=6, font_px=px)
+        cform = cond_card.make_form()
+
+        item_box = QWidget()
+        item_box.setStyleSheet("background: transparent;")
+        ifl = _FlowLayout(item_box, margin=0, hspacing=5, vspacing=4)
+        kind_icon = {C_TEMPLATE: "📷", C_COLOR: "🎨", C_VAR: "🧮"}
+        kind_color = {
+            C_TEMPLATE: ("#2563eb", "#dbeafe"),
+            C_COLOR: ("#7c3aed", "#ede9fe"),
+            C_VAR: ("#059669", "#d1fae5"),
+        }
+        cur_idx = names.index(cur) if cur in names else 0
+        for it in cond.items:
+            acc, fl_c = kind_color.get(it.kind, ("#3b82f6", "#eff6ff"))
+            ic = kind_icon.get(it.kind, "•")
+            b_it = _make_pill(
+                f"{ic} {it.name}",
+                active=(it.name == cur),
+                accent_hex=acc,
+                fill_hex=fl_c,
+                tooltip=f"{it.name}：{it.summary()}",
+                font_px=px,
+            )
+            b_it.clicked.connect(lambda _=0, nm=it.name: self._select_cond_item(n, nm))
+            ifl.addWidget(b_it)
+
+        b_add = _make_tool_chip("＋项", "添加一个新的条件判定项", font_px=px)
+        b_up = _make_tool_chip("←", "前移当前项", font_px=px)
+        b_dn = _make_tool_chip("→", "后移当前项", font_px=px)
+        b_del = _make_tool_chip("删除", "删除当前项", font_px=px)
+        b_del.setEnabled(len(cond.items) > 1)
+        b_up.setEnabled(cur_idx > 0)
+        b_dn.setEnabled(cur_idx < len(cond.items) - 1)
         b_add.clicked.connect(lambda: self._add_item(n))
         b_del.clicked.connect(lambda: self._del_item(n))
         b_up.clicked.connect(lambda: self._move_item(n, -1))
         b_dn.clicked.connect(lambda: self._move_item(n, 1))
-        for b in (b_add, b_del, b_up, b_dn):
-            row.addWidget(b)
-        form.addRow("", row)
+        for b in (b_add, b_up, b_dn, b_del):
+            ifl.addWidget(b)
+        cform.addRow(item_box)
 
         # ---- 选中项的细节 ----
-        it = cond.item(self._cur_item_name(n) or (cond.items[0].name if cond.items else ""))
+        it = cond.item(cur or (cond.items[0].name if cond.items else ""))
         if it is not None:
-            self._build_item_detail(n, it, form)
+            self._build_item_detail(n, it, cform)
 
         # ---- 表达式 ----
         ed = QLineEdit(cond.expr)
         ed.setPlaceholderText("留空 = 全部项用 and 连接，如：(项1 or 项2) and not 项3")
         ed.editingFinished.connect(lambda: self._set_expr(n, ed.text()))
-        form.addRow("表达式", ed)
+        cform.addRow("表达式", ed)
 
         err = _validate_expr(cond)
         hint = QLabel(err or f"生效：{cond.effective_expr()}")
+        hpx = max(9, px - 1)
         if err:
-            hint.setStyleSheet("color:#c62828;")
+            hint.setStyleSheet(f"color:#c62828; font-size:{hpx}px; background:transparent;")
         else:
-            hint.setStyleSheet("color:#666;")
+            hint.setStyleSheet(f"color:#64748b; font-size:{hpx}px; background:transparent;")
         hint.setWordWrap(True)
-        form.addRow("", hint)
+        cform.addRow("", hint)
+
+        form.addRow(cond_card)
 
     def _build_item_detail(self, n: Node, it: CondItem, form: QFormLayout) -> None:
         cb = QComboBox()
@@ -790,6 +1441,27 @@ class PropsPanel(QWidget):
 
         elif it.kind == C_TEMPLATE:
             self._build_template_preview(it, form)
+
+            sp = QDoubleSpinBox()
+            sp.setRange(0.1, 1.0)
+            sp.setSingleStep(0.05)
+            sp.setValue(it.threshold)
+            sp.valueChanged.connect(lambda v, i=it: self._set_item(n, i, "threshold", v))
+            form.addRow("相似度阈值", sp)
+
+            b = QPushButton(f"在画面上框选生成模板 → {it.name}")
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(
+                f"QPushButton {{"
+                f"  background: #fffbeb; color: #b45309; font-weight: 600;"
+                f"  border: 1px solid #f59e0b; border-left: 4px solid #f59e0b;"
+                f"  border-radius: 5px; padding: 4px 10px; font-size: {self._font_size}px;"
+                f"}}"
+                "QPushButton:hover { background: #fef3c7; border-color: #d97706; }"
+            )
+            b.clicked.connect(lambda _=0, i=it: self.pick_rect_for.emit(n, i.name))
+            form.addRow("", b)
+
             cb_scope = QComboBox()
             cb_scope.setObjectName("template_scope_combo")
             cb_scope.addItem("全屏搜索", "full")
@@ -803,18 +1475,17 @@ class PropsPanel(QWidget):
             if it.search:
                 b_search = QPushButton("在画面上框选搜索范围")
                 b_search.setObjectName("btn_pick_search")
+                b_search.setCursor(Qt.PointingHandCursor)
+                b_search.setStyleSheet(
+                    f"QPushButton {{"
+                    f"  background: #ecfeff; color: #0e7490; font-weight: 600;"
+                    f"  border: 1px solid #06b6d4; border-left: 4px solid #06b6d4;"
+                    f"  border-radius: 5px; padding: 4px 10px; font-size: {self._font_size}px;"
+                    f"}}"
+                    "QPushButton:hover { background: #cffafe; border-color: #0891b2; }"
+                )
                 b_search.clicked.connect(lambda _=0, i=it: self.pick_search_for.emit(n, i.name))
                 form.addRow("", b_search)
-
-            sp = QDoubleSpinBox()
-            sp.setRange(0.1, 1.0)
-            sp.setSingleStep(0.05)
-            sp.setValue(it.threshold)
-            sp.valueChanged.connect(lambda v, i=it: self._set_item(n, i, "threshold", v))
-            form.addRow("相似度阈值", sp)
-            b = QPushButton(f"在画面上框选生成模板 → {it.name}")
-            b.clicked.connect(lambda _=0, i=it: self.pick_rect_for.emit(n, i.name))
-            form.addRow("", b)
 
         elif it.kind == C_VAR:
             vp_lhs = _VarPickerRow(
@@ -1069,30 +1740,39 @@ class PropsPanel(QWidget):
             if ci == 0:
                 n.cond = cur_case.cond
 
-        # ---- 情况分支列表 ----
-        lb_cases = QListWidget()
-        lb_cases.setObjectName("check_cases_list")
-        lb_cases.setFixedHeight(min(96, max(48, len(cases) * 24 + 8)))
-        for c in cases:
+        # ---- 横向彩色情况分支标签 ----
+        px = self._font_size
+        case_box = QWidget()
+        case_box.setStyleSheet("background: transparent;")
+        cfl = _FlowLayout(case_box, margin=0, hspacing=5, vspacing=4)
+        for idx, c in enumerate(cases):
             want = "出现" if c.expect else "消失"
-            lb_cases.addItem(f"{c.name}  (等{want}，{len(c.body)} 步)")
-        lb_cases.setCurrentRow(ci)
-        lb_cases.currentRowChanged.connect(lambda r: self._on_case_row(n, r))
-        form.addRow("情况分支", lb_cases)
+            tip = f"{c.name}（等{want}，{len(c.body)} 步）" + (f"\n备注: {c.note}" if c.note else "")
+            b_c = _make_pill(
+                f"{c.name} ({len(c.body)})",
+                active=(idx == ci),
+                accent_hex="#0891b2",
+                fill_hex="#cffafe",
+                tooltip=tip,
+                font_px=px,
+            )
+            b_c.clicked.connect(lambda _=0, r=idx: self._on_case_row(n, r))
+            cfl.addWidget(b_c)
 
-        crow = QHBoxLayout()
-        b_add_c = QPushButton("＋情况")
-        b_del_c = QPushButton("删除")
+        b_add_c = _make_tool_chip("＋情况", "添加新情况分支", font_px=px)
+        b_up_c = _make_tool_chip("←", "提高优先级", font_px=px)
+        b_dn_c = _make_tool_chip("→", "降低优先级", font_px=px)
+        b_del_c = _make_tool_chip("删除", "删除当前情况分支", font_px=px)
         b_del_c.setEnabled(len(cases) > 1)
-        b_up_c = QPushButton("↑")
-        b_dn_c = QPushButton("↓")
+        b_up_c.setEnabled(ci > 0)
+        b_dn_c.setEnabled(ci < len(cases) - 1)
         b_add_c.clicked.connect(lambda: self._add_case(n))
         b_del_c.clicked.connect(lambda: self._del_case(n))
         b_up_c.clicked.connect(lambda: self._move_case(n, -1))
         b_dn_c.clicked.connect(lambda: self._move_case(n, 1))
-        for b in (b_add_c, b_del_c, b_up_c, b_dn_c):
-            crow.addWidget(b)
-        form.addRow("", crow)
+        for b in (b_add_c, b_up_c, b_dn_c, b_del_c):
+            cfl.addWidget(b)
+        form.addRow(case_box)
 
         # ---- 当前选中情况的名称、期望与条件 ----
         ed_cname = QLineEdit(cur_case.name)
@@ -1326,6 +2006,59 @@ class PropsPanel(QWidget):
         tip.setWordWrap(True)
         tip.setStyleSheet("color:#666; font-size:11px;")
         form.addRow("", tip)
+
+    def _build_python(self, n: Node, form: QFormLayout) -> None:
+        """Python 代码块节点：语法高亮 + 实时语法检查 + 放大编辑弹窗。"""
+        px = self._font_size
+        ed = _PythonCodeEdit(n.code, font_px=px)
+        ed.setMinimumHeight(160)
+        ed.setMaximumHeight(280)
+
+        status = QLabel()
+        hpx = max(9, px - 1)
+
+        def _sync_code() -> None:
+            txt = ed.toPlainText()
+            ok, msg = _check_python_syntax(txt)
+            status.setText(msg)
+            status.setStyleSheet(
+                f"color: {'#059669' if ok else '#dc2626'}; font-size: {hpx}px; background: transparent;"
+            )
+            if txt != n.code:
+                self._set("code", txt)
+
+        ed.textChanged.connect(_sync_code)
+        ok0, msg0 = _check_python_syntax(n.code)
+        status.setText(msg0)
+        status.setStyleSheet(
+            f"color: {'#059669' if ok0 else '#dc2626'}; font-size: {hpx}px; background: transparent;"
+        )
+        form.addRow(ed)
+
+        srow = QHBoxLayout()
+        srow.setContentsMargins(0, 0, 0, 0)
+        srow.addWidget(status, 1)
+        b_pop = _make_tool_chip("⛶ 放大编辑", "在独立大窗口中编辑代码", font_px=px)
+
+        def _open_big() -> None:
+            dlg = _PythonEditorDialog(ed.toPlainText(), font_px=px, parent=self)
+            if dlg.exec() == QDialog.Accepted:
+                new_code = dlg.code_text()
+                ed.setPlainText(new_code)
+
+        b_pop.clicked.connect(_open_big)
+        srow.addWidget(b_pop)
+        form.addRow(srow)
+
+        tip = QLabel(
+            "• 局部变量直接读写，执行完自动写回流程；全局变量用 g.变量\n"
+            "• 内置：print() / click(x,y) / long_press(x,y,hold) / wait(s) / grab()\n"
+            "• 流程控制：fail('原因') / break_loop(1) / return_flow(True/False)\n"
+            "• 只读上下文：_hit_x _hit_y _i _n _mouse；支持任意 import"
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"color: #64748b; font-size: {hpx}px; background: transparent;")
+        form.addRow(tip)
 
     def _build_read(self, n: Node, form: QFormLayout) -> None:
         vp = _VarPickerRow(

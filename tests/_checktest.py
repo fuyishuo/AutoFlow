@@ -8,10 +8,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
 import numpy as np
 
-from AutoProject.core import engine as eng_mod
-from AutoProject.core.capture import Frame
-from AutoProject.core.engine import Engine, Event
-from AutoProject.model.nodes import (
+from AutoFlow.core import engine as eng_mod
+from AutoFlow.core.capture import Frame
+from AutoFlow.core.engine import Engine, Event
+from AutoFlow.model.nodes import (
     N_CHECK,
     C_COLOR,
     Condition,
@@ -19,7 +19,7 @@ from AutoProject.model.nodes import (
     Node,
     Sample,
 )
-from AutoProject.model.workspace import Workspace
+from AutoFlow.model.workspace import Workspace
 
 ok, bad = [], []
 
@@ -63,7 +63,7 @@ def cond():
 
 def run(nodes, frames):
     evs = []
-    ws = Workspace(root=pathlib.Path("AutoProject/AutoData"))
+    ws = Workspace(root=pathlib.Path("AutoFlow/AutoData"))
     e = Engine(ws, hook=evs.append)
     e._grabber = FakeGrabber(frames)
 
@@ -71,7 +71,7 @@ def run(nodes, frames):
         pass
 
     # 直接调内部执行，绕开窗口解析
-    from AutoProject.core.engine import _Ctx
+    from AutoFlow.core.engine import _Ctx
 
     ctx = _Ctx(win=FakeWin(), variables={})
     try:
@@ -124,7 +124,7 @@ evs, err = run(nodes, [MISS])
 check("stop aborts", err is not None)
 
 # 7) 检测节点不产生任何点击 —— 用 monkeypatch 拦截 control
-import AutoProject.core.control as ctrl
+import AutoFlow.core.control as ctrl
 
 
 class Guard:

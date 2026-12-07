@@ -197,3 +197,27 @@ class WindowProfileStore:
     def set_ui_layout(self, data: dict) -> None:
         self._s.setValue(self.UI_LAYOUT_KEY, json.dumps(data, ensure_ascii=False))
         self._s.sync()
+
+    # ---- 编辑区字体大小 ----
+    def editor_font_size(self, default: int = 13) -> int:
+        try:
+            v = int(self._s.value("editor_font_size", default))
+            return max(9, min(26, v))
+        except (TypeError, ValueError):
+            return default
+
+    def set_editor_font_size(self, size: int) -> None:
+        self._s.setValue("editor_font_size", max(9, min(26, int(size))))
+        self._s.sync()
+
+    # ---- 全局界面字体大小（Alt+Shift++/-，不影响编辑区字号） ----
+    def ui_font_size(self, default: int = 12) -> int:
+        try:
+            v = int(self._s.value("ui_font_size", default))
+            return max(9, min(22, v))
+        except (TypeError, ValueError):
+            return default
+
+    def set_ui_font_size(self, size: int) -> None:
+        self._s.setValue("ui_font_size", max(9, min(22, int(size))))
+        self._s.sync()

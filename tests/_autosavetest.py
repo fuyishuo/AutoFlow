@@ -19,17 +19,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
 
 ensure_dpi_aware()
 
 from PySide6.QtCore import QEvent, QEventLoop, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
-from AutoProject.model.history import FlowHistory  # noqa: E402
-from AutoProject.model.nodes import A_CLICK, A_WAIT, FlowFile, N_ACTION, Node  # noqa: E402
-from AutoProject.model.workspace import Workspace  # noqa: E402
-from AutoProject.ui.main_window import MainWindow  # noqa: E402
+from AutoFlow.model.history import FlowHistory  # noqa: E402
+from AutoFlow.model.nodes import A_CLICK, A_WAIT, FlowFile, N_ACTION, Node  # noqa: E402
+from AutoFlow.model.workspace import Workspace  # noqa: E402
+from AutoFlow.ui.main_window import MainWindow  # noqa: E402
 
 app = QApplication(sys.argv)
 results: list[tuple[str, bool, str]] = []

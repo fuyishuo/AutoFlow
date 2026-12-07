@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
 
 ensure_dpi_aware()
 
@@ -19,8 +19,8 @@ import numpy as np  # noqa: E402
 from PySide6.QtCore import QPointF, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from AutoProject.core.capture import Frame  # noqa: E402
-from AutoProject.ui.screen_view import (  # noqa: E402
+from AutoFlow.core.capture import Frame  # noqa: E402
+from AutoFlow.ui.screen_view import (  # noqa: E402
     ZOOM_MAX,
     ZOOM_MIN,
     ScreenView,

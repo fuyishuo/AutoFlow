@@ -584,6 +584,24 @@ def _extract_names_from_expr(expr_text: str, locals_out: set[str], globals_out: 
                 globals_out.add(f"g.{nd.attr}")
 
 
+def _extract_names_from_code(code_text: str, locals_out: set[str], globals_out: set[str]) -> None:
+    """用 ast.parse 静态扫描 Python 代码块里赋值/引用的局部变量与 g.全局变量。"""
+    src = (code_text or "").strip()
+    if not src:
+        return
+    try:
+        tree = ast.parse(src, mode="exec")
+    except SyntaxError:
+        return
+    for nd in ast.walk(tree):
+        if isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Store):
+            if not nd.id.startswith("_") and nd.id not in BUILTIN_NAMES and nd.id != "g":
+                locals_out.add(nd.id)
+        elif isinstance(nd, ast.Attribute) and isinstance(nd.value, ast.Name) and nd.value.id == "g":
+            if nd.attr and not nd.attr.startswith("_") and nd.attr not in BUILTIN_NAMES:
+                globals_out.add(f"g.{nd.attr}")
+
+
 def _extract_from_cond(cond: Any, locals_out: set[str], globals_out: set[str]) -> None:
     if cond is None:
         return
@@ -613,8 +631,13 @@ def collect_flow_vars(flow: Any) -> tuple[list[str], list[str]]:
                 val = getattr(n, attr, "")
                 if val:
                     _extract_names_from_expr(val, locals_set, globals_set)
+            if getattr(n, "code", ""):
+                _extract_names_from_code(n.code, locals_set, globals_set)
             _extract_from_cond(getattr(n, "cond", None), locals_set, globals_set)
             _extract_from_cond(getattr(n, "until", None), locals_set, globals_set)
+            for br in getattr(n, "elifs", []) or []:
+                _extract_from_cond(getattr(br, "cond", None), locals_set, globals_set)
+                walk(getattr(br, "body", []) or [])
             for cc in getattr(n, "cases", []) or []:
                 _extract_from_cond(getattr(cc, "cond", None), locals_set, globals_set)
                 walk(getattr(cc, "body", []) or [])

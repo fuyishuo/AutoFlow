@@ -157,6 +157,9 @@ class ScreenView(QLabel):
         self._color_samples: list[tuple[int, int, tuple[int, int, int]]] = []
         self._mark_rect = None
         self._mark_rect_dashed = False
+        self._template_rect = None
+        self._drag_color = QColor("#f59e0b")
+        self._drag_dashed = False
 
         # 平移
         self._panning = False
@@ -183,6 +186,10 @@ class ScreenView(QLabel):
         self.setText("（还没有抓取画面）\n点「抓取当前画面」，或把图片拖进来")
         self.update()
 
+    def set_drag_style(self, color_hex: str = "#f59e0b", dashed: bool = False) -> None:
+        self._drag_color = QColor(color_hex)
+        self._drag_dashed = bool(dashed)
+
     def set_marks(
         self,
         points: list[tuple[int, int]] = (),
@@ -190,11 +197,13 @@ class ScreenView(QLabel):
         *,
         color_samples: list[tuple[int, int, tuple[int, int, int]]] = (),
         rect_dashed: bool = False,
+        template_rect=None,
     ) -> None:
         self._marks = list(points)
         self._color_samples = list(color_samples)
         self._mark_rect = rect
         self._mark_rect_dashed = bool(rect_dashed)
+        self._template_rect = template_rect
         self.update()
 
     # ---------------- 缩放 / 平移 ----------------
@@ -211,12 +220,24 @@ class ScreenView(QLabel):
             return 0, 0
         return int(self._frame.width), int(self._frame.height)
 
+    def _dpr(self) -> float:
+        """当前屏幕的 DPI 缩放比（125% 缩放下为 1.25；离屏测试为 1.0）。"""
+        try:
+            d = float(self.devicePixelRatioF())
+            return d if d > 0 else 1.0
+        except Exception:
+            return 1.0
+
+    def physical_zoom(self) -> float:
+        """相对真实物理像素的缩放倍率（1.0 = 物理 1:1 点对点）。"""
+        return self._tf.zoom * self._dpr()
+
     def _apply_fit(self) -> None:
         iw, ih = self._img_size()
         if iw <= 0 or ih <= 0:
             return
         self._tf = fit_transform(iw, ih, max(1, self.width()), max(1, self.height()))
-        self.zoom_changed.emit(self._tf.zoom)
+        self.zoom_changed.emit(self.physical_zoom())
 
     def fit_to_window(self) -> None:
         """适应窗口，并恢复自动适应。"""
@@ -225,11 +246,12 @@ class ScreenView(QLabel):
         self.update()
 
     def zoom_to_100(self) -> None:
-        """回到 100%，以控件中心为锚点。"""
+        """回到物理像素 1:1（100%），消除 Windows 125%/150% 缩放带来的放大偏差。"""
         self._auto_fit = False
         cx, cy = self.width() / 2.0, self.height() / 2.0
-        self._tf = zoom_at_point(self._tf, 1.0, cx, cy)
-        self.zoom_changed.emit(self._tf.zoom)
+        target_logical_zoom = 1.0 / self._dpr()
+        self._tf = zoom_at_point(self._tf, target_logical_zoom, cx, cy)
+        self.zoom_changed.emit(self.physical_zoom())
         self.update()
 
     def set_zoom(self, z: float, anchor: QPointF | None = None) -> None:
@@ -237,7 +259,7 @@ class ScreenView(QLabel):
         if anchor is None:
             anchor = QPointF(self.width() / 2.0, self.height() / 2.0)
         self._tf = zoom_at_point(self._tf, z, anchor.x(), anchor.y())
-        self.zoom_changed.emit(self._tf.zoom)
+        self.zoom_changed.emit(self.physical_zoom())
         self.update()
 
     def zoom_in(self) -> None:
@@ -594,12 +616,28 @@ class ScreenView(QLabel):
             px, py = self._frame.to_pixel(x, y) if self._frame else (x, y)
             tl = self._tf.img_to_view(px, py)
             br = self._tf.img_to_view(px + w, py + h)
+            r_draw = QRect(QPoint(int(tl[0]), int(tl[1])), QPoint(int(br[0]), int(br[1])))
             if self._mark_rect_dashed:
-                p.setPen(QPen(QColor(0, 210, 255), 2, Qt.DashLine))
+                p.save()
+                p.setBrush(QColor(6, 182, 212, 28))
+                p.setPen(QPen(QColor("#06b6d4"), 2, Qt.DashLine))
+                p.drawRect(r_draw)
+                p.restore()
             else:
                 p.setPen(QPen(QColor(255, 60, 60), 2))
-            p.drawRect(QRect(QPoint(int(tl[0]), int(tl[1])),
-                             QPoint(int(br[0]), int(br[1]))))
+                p.drawRect(r_draw)
+
+        if self._template_rect:
+            x, y, w, h = self._template_rect
+            px, py = self._frame.to_pixel(x, y) if self._frame else (x, y)
+            tl = self._tf.img_to_view(px, py)
+            br = self._tf.img_to_view(px + w, py + h)
+            r_tpl = QRect(QPoint(int(tl[0]), int(tl[1])), QPoint(int(br[0]), int(br[1])))
+            p.save()
+            p.setBrush(QColor(245, 158, 11, 36))
+            p.setPen(QPen(QColor("#f59e0b"), 2, Qt.SolidLine))
+            p.drawRect(r_tpl)
+            p.restore()
 
     def _draw_crosshair(self, p: QPainter) -> None:
         if self._cursor_vpos is None or self._frame is None:
@@ -650,21 +688,34 @@ class ScreenView(QLabel):
         super().paintEvent(ev)
         if self._pix and self._frame:
             iw, ih = self._img_size()
-            dst_w = max(1, int(round(iw * self._tf.zoom)))
-            dst_h = max(1, int(round(ih * self._tf.zoom)))
-            mode = Qt.FastTransformation if self._tf.zoom >= NEAREST_ZOOM_THRESHOLD \
-                else Qt.SmoothTransformation
-            scaled = self._pix.scaled(dst_w, dst_h, Qt.IgnoreAspectRatio, mode)
+            dpr = self._dpr()
+            phys_zoom = self._tf.zoom * dpr
+            if abs(phys_zoom - 1.0) < 1e-3:
+                # 物理 1:1 点对点直出，不做任何插值重采样
+                scaled = QPixmap(self._pix)
+            else:
+                phys_w = max(1, int(round(iw * phys_zoom)))
+                phys_h = max(1, int(round(ih * phys_zoom)))
+                mode = Qt.FastTransformation if phys_zoom >= NEAREST_ZOOM_THRESHOLD \
+                    else Qt.SmoothTransformation
+                scaled = self._pix.scaled(phys_w, phys_h, Qt.IgnoreAspectRatio, mode)
+            scaled.setDevicePixelRatio(dpr)
 
             p = QPainter(self)
-            p.drawPixmap(QPoint(int(round(self._tf.ox)), int(round(self._tf.oy))), scaled)
+            p.drawPixmap(QPointF(self._tf.ox, self._tf.oy), scaled)
             self._draw_marks(p)
             self._draw_crosshair(p)
 
-            # 拖拽框
+            # 拖拽框（模板=琥珀橙实线，搜索范围=青蓝虚线）
             if self._drag_start is not None and self._drag_cur is not None:
-                p.setPen(QPen(QColor(0, 168, 255), 2))
+                p.save()
+                fill_c = QColor(self._drag_color)
+                fill_c.setAlpha(36)
+                p.setBrush(fill_c)
+                style = Qt.DashLine if self._drag_dashed else Qt.SolidLine
+                p.setPen(QPen(self._drag_color, 2, style))
                 p.drawRect(QRect(self._drag_start.toPoint(), self._drag_cur.toPoint()).normalized())
+                p.restore()
             self._draw_flow_drop_overlay(p)
             p.end()
         elif self._flow_drag_name is not None:

@@ -11,21 +11,21 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware
 
 ensure_dpi_aware()
 
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from AutoProject.core.winenv.window import (
+from AutoFlow.core.winenv.window import (
     find_window,
     fit_client_size,
     move_frame_to,
     snapshot,
 )
-from AutoProject.ui.main_window import MainWindow
-from AutoProject.ui.settings import WindowProfile, WindowProfileStore
+from AutoFlow.ui.main_window import MainWindow
+from AutoFlow.ui.settings import WindowProfile, WindowProfileStore
 
 app = QApplication(sys.argv)
 results: list[tuple[str, bool, str]] = []

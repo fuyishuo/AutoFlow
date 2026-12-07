@@ -36,12 +36,16 @@ class OutputTab(QWidget):
         self.view = QPlainTextEdit()
         self.view.setReadOnly(True)
         self.view.setMaximumBlockCount(5000)
-        self.view.setStyleSheet(
-            "QPlainTextEdit { font-family: Consolas, 'Microsoft YaHei UI', monospace; font-size: 12px; }"
-        )
+        self.set_font_size(12)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.view)
+
+    def set_font_size(self, px: int) -> None:
+        px = max(9, min(22, int(px)))
+        self.view.setStyleSheet(
+            f"QPlainTextEdit {{ font-family: Consolas, 'Microsoft YaHei UI', monospace; font-size: {px}px; }}"
+        )
 
     def append_line(self, text: str, *, is_detail: bool = False) -> None:
         self._records.append((is_detail, text))

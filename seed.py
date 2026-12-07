@@ -1,7 +1,7 @@
-"""一键生成示例工作区，坐标取自旧 AutoProject 的 ab2 代码。
+"""一键生成示例工作区，坐标取自旧 AutoFlow 的 ab2 代码。
 
 用法：
-    python -m AutoProject.seed
+    python -m AutoFlow.seed
 会生成 ./AutoData/ 目录。
 """
 

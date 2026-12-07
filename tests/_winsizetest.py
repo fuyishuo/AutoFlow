@@ -12,11 +12,11 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware
 
 ensure_dpi_aware()
 
-from AutoProject.core.winenv.window import (  # noqa: E402
+from AutoFlow.core.winenv.window import (  # noqa: E402
     WindowError,
     find_window,
     fit_client_size,

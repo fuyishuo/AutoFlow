@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
 
 ensure_dpi_aware()  # 必须在 import PySide6 之前
 
@@ -61,8 +61,8 @@ def main() -> None:
 
     tmp = tempfile.mkdtemp(prefix="ap2size_")
     ws_root = pathlib.Path(tmp)
-    from AutoProject.model.nodes import FlowFile, Node, A_CLICK, A_WAIT, N_ACTION
-    from AutoProject.model.workspace import Workspace
+    from AutoFlow.model.nodes import FlowFile, Node, A_CLICK, A_WAIT, N_ACTION
+    from AutoFlow.model.workspace import Workspace
 
     ws = Workspace(ws_root)
     ws.ensure()
@@ -77,7 +77,7 @@ def main() -> None:
         ),
     )
 
-    from AutoProject.ui.main_window import MainWindow
+    from AutoFlow.ui.main_window import MainWindow
 
     win = MainWindow()
     win.ws = ws

@@ -7,9 +7,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
 import numpy as np
 
-from AutoProject.core.capture import Frame
-from AutoProject.core.recognize import ColorCheck, SamplePoint, TemplateCheck
-from AutoProject.model.nodes import Condition, FlowFile, Node, Sample
+from AutoFlow.core.capture import Frame
+from AutoFlow.core.recognize import ColorCheck, SamplePoint, TemplateCheck
+from AutoFlow.model.nodes import Condition, FlowFile, Node, Sample
 
 ok = []
 bad = []
@@ -57,13 +57,13 @@ f = FlowFile(name="t", nodes=[n])
 check("flow roundtrip", FlowFile.from_dict(f.to_dict()).nodes[0].type == "if")
 
 # ---------- 变量十进制运算与浮点容差比较 ----------
-from AutoProject.core.engine import Engine, _Ctx
-from AutoProject.core.recognize.evaluator import Evaluator
-from AutoProject.model.nodes import C_VAR, CondItem, N_SET
-from AutoProject.model.workspace import Workspace
+from AutoFlow.core.engine import Engine, _Ctx
+from AutoFlow.core.recognize.evaluator import Evaluator
+from AutoFlow.model.nodes import C_VAR, CondItem, N_SET
+from AutoFlow.model.workspace import Workspace
 
 events = []
-ws = Workspace(root=pathlib.Path("AutoProject/AutoData"))
+ws = Workspace(root=pathlib.Path("AutoFlow/AutoData"))
 eng = Engine(ws, hook=events.append)
 
 ctx = _Ctx(win=None, title="None", variables={})

@@ -5,14 +5,14 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware
 
 ensure_dpi_aware()
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from AutoProject.ui.main_window import MainWindow  # noqa: E402
-from AutoProject.ui.settings import WindowProfile, WindowProfileStore  # noqa: E402
+from AutoFlow.ui.main_window import MainWindow  # noqa: E402
+from AutoFlow.ui.settings import WindowProfile, WindowProfileStore  # noqa: E402
 
 app = QApplication(sys.argv)
 ok, bad = [], []

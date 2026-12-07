@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import copy
 import math
+import random
 import threading
 import time
+import types
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Callable, Optional
@@ -30,9 +32,11 @@ from ..model.nodes import (
     N_STOP,
     N_RETURN,
     N_PRINT,
+    N_PYTHON,
     A_CLICK,
     A_LONGPRESS,
     A_WAIT,
+    A_RANDOM_CLICK,
     L_TIMES,
     L_UNTIL,
     L_FOREACH,
@@ -316,6 +320,8 @@ class Engine:
             raise FlowReturn(node.return_ok)
         elif node.type == N_PRINT:
             self._do_print(node, ctx, depth)
+        elif node.type == N_PYTHON:
+            self._do_python(node, ctx, depth)
         else:
             raise RunError(f"未知节点类型 {node.type}")
 
@@ -332,6 +338,33 @@ class Engine:
             return
 
         frame = self._grab(ctx)
+
+        if node.action == A_RANDOM_CLICK:
+            candidates: list[tuple[int, int]] = []
+            if (node.point_expr or "").strip():
+                expr_src = node.point_expr.strip()
+                b_env = self._builtin_env(ctx, frame)
+                try:
+                    raw = eval_expr(expr_src, merge_eval_env(ctx.variables, b_env), ctx.globals)
+                except Exception as e:
+                    raise RunError(f"计算随机点击列表失败（{expr_src}）：{e}") from None
+                if not isinstance(raw, (list, tuple)) or not raw:
+                    raise RunError(f"随机点击列表 {expr_src} 必须是非空的坐标列表，实际为 {raw!r}")
+                for elem in raw:
+                    if not isinstance(elem, (list, tuple)) or len(elem) != 2:
+                        raise RunError(f"随机点击列表元素必须是 (x, y)，实际为 {elem!r}")
+                    candidates.append((int(round(float(elem[0]))), int(round(float(elem[1])))))
+            else:
+                if not node.points:
+                    raise RunError("随机点击节点没有设置任何候选位置")
+                candidates = [(int(p[0]), int(p[1])) for p in node.points if len(p) >= 2]
+            bx, by = random.choice(candidates)
+            j = max(0, int(node.jitter or 0))
+            tx = bx + (random.randint(-j, j) if j else 0)
+            ty = by + (random.randint(-j, j) if j else 0)
+            self._log(f"随机点击 ({tx}, {ty})（共 {len(candidates)} 个候选位置）")
+            control.click(frame, tx, ty, duration=node.duration)
+            return
 
         if node.use_last_hit:
             if ctx.last_hit_point is None:
@@ -511,7 +544,32 @@ class Engine:
                 rect=res.rect,
             )
         )
-        self._run_nodes(node.then if res.ok else node.otherwise, ctx, depth + 1)
+        if res.ok:
+            self._run_nodes(node.then, ctx, depth + 1)
+            return
+
+        for idx, br in enumerate(node.elifs):
+            if br.cond is None:
+                continue
+            eres = self._eval.evaluate(
+                br.cond, frame, ctx.variables, globals_vars=ctx.globals, builtin_env=b_env
+            )
+            self._emit(
+                Event(
+                    "matched",
+                    node_id=node.id,
+                    depth=depth,
+                    text=f"elif {idx + 1} {'成立' if eres.ok else '不成立'}",
+                    score=eres.score,
+                    frame=frame,
+                    rect=eres.rect,
+                )
+            )
+            if eres.ok:
+                self._run_nodes(br.body, ctx, depth + 1)
+                return
+
+        self._run_nodes(node.otherwise, ctx, depth + 1)
 
     def _set_loop_vars(self, ctx: _Ctx, node: Node, cur_i: int, total_n: int) -> None:
         ctx.variables["_i"] = int(cur_i)
@@ -675,11 +733,122 @@ class Engine:
         )
         self._emit(Event("print", node_id=node.id, depth=depth, text=text))
 
+    def _do_python(self, node: Node, ctx: _Ctx, depth: int) -> None:
+        src = (node.code or "").strip()
+        if not src:
+            return
+
+        class _GlobalProxy:
+            """跨流全局变量代理：g.foo = 1 直接读写 ctx.globals['foo']。"""
+
+            def __init__(self, store: dict[str, Any]) -> None:
+                object.__setattr__(self, "_store", store)
+
+            def __getattr__(self, key: str) -> Any:
+                store = object.__getattribute__(self, "_store")
+                if key in store:
+                    return store[key]
+                raise AttributeError(f"全局变量 g.{key} 未定义")
+
+            def __setattr__(self, key: str, value: Any) -> None:
+                if key.startswith("_"):
+                    raise AttributeError("全局变量名不能以 _ 开头")
+                object.__getattribute__(self, "_store")[key] = value
+
+            def __delattr__(self, key: str) -> None:
+                object.__getattribute__(self, "_store").pop(key, None)
+
+            def __getitem__(self, key: str) -> Any:
+                return object.__getattribute__(self, "_store")[key]
+
+            def __setitem__(self, key: str, value: Any) -> None:
+                object.__getattribute__(self, "_store")[key] = value
+
+            def __contains__(self, key: str) -> bool:
+                return key in object.__getattribute__(self, "_store")
+
+            def get(self, key: str, default: Any = None) -> Any:
+                return object.__getattribute__(self, "_store").get(key, default)
+
+            def to_dict(self) -> dict[str, Any]:
+                return dict(object.__getattribute__(self, "_store"))
+
+        def _py_print(*args: Any, sep: str = " ", end: str = "") -> None:
+            msg = sep.join(str(a) for a in args) + (end if end and end != "\n" else "")
+            self._emit(Event("print", node_id=node.id, depth=depth, text=msg))
+
+        def _py_grab() -> Frame:
+            self._check_stop()
+            return self._grab(ctx)
+
+        def _py_click(x: int, y: int, duration: float = 0.1) -> None:
+            self._check_stop()
+            frame = self._grab(ctx)
+            control.click(frame, int(x), int(y), duration=float(duration))
+
+        def _py_long_press(x: int, y: int, hold: float = 1.0) -> None:
+            self._check_stop()
+            frame = self._grab(ctx)
+            control.long_press(frame, int(x), int(y), hold=float(hold))
+
+        def _py_wait(seconds: float) -> None:
+            self._sleep(float(seconds))
+
+        def _py_fail(reason: str = "Python 代码触发失败") -> None:
+            raise RunError(str(reason))
+
+        def _py_break_loop(levels: int = 1) -> None:
+            raise LoopBreak(max(1, int(levels)))
+
+        def _py_return_flow(ok: bool = True) -> None:
+            raise FlowReturn(bool(ok))
+
+        injected_keys = {
+            "g", "print", "click", "long_press", "wait", "grab",
+            "fail", "break_loop", "return_flow",
+        }
+        b_env = self._builtin_env(ctx)
+        ns: dict[str, Any] = {}
+        ns.update(b_env)
+        ns.update(ctx.variables)
+        ns.update({
+            "g": _GlobalProxy(ctx.globals),
+            "print": _py_print,
+            "click": _py_click,
+            "long_press": _py_long_press,
+            "wait": _py_wait,
+            "grab": _py_grab,
+            "fail": _py_fail,
+            "break_loop": _py_break_loop,
+            "return_flow": _py_return_flow,
+        })
+
+        try:
+            compiled = compile(node.code, f"<python:{node.id}>", "exec")
+            exec(compiled, ns, ns)
+        except (StopRequested, LoopBreak, FlowReturn, RunError):
+            raise
+        except Exception as e:
+            raise RunError(f"Python 执行错误：{type(e).__name__}: {e}") from None
+        finally:
+            # 写回所有非私有、非内置、非模块/函数/类的普通变量到 ctx.variables
+            skip_types = (types.ModuleType, types.FunctionType, types.BuiltinFunctionType, type)
+            for k, v in ns.items():
+                if k.startswith("_") or k in injected_keys or k in BUILTIN_NAMES:
+                    continue
+                if isinstance(v, skip_types):
+                    continue
+                ctx.variables[k] = v
+
     # ---------------- 描述 ----------------
     def _label(self, node: Node) -> str:
         if node.type == N_ACTION:
             if node.action == A_WAIT:
                 return f"等待 {node.seconds}s"
+            if node.action == A_RANDOM_CLICK:
+                if (node.point_expr or "").strip():
+                    return f"随机点击 {node.point_expr.strip()}"
+                return f"随机点击（{len(node.points)} 个位置）" if node.points else "随机点击（未设位置）"
             name = "点击" if node.action == A_CLICK else "长按"
             if node.use_last_hit:
                 return f"{name} 上次命中"
@@ -712,6 +881,9 @@ class Engine:
             return "✅ 返回成功" if node.return_ok else "❌ 返回失败"
         if node.type == N_PRINT:
             return f"💬 打印 {node.message or '（空）'}"
+        if node.type == N_PYTHON:
+            first = next((ln.strip() for ln in (node.code or "").splitlines() if ln.strip()), "")
+            return f"🐍 Python：{first}" if first else "🐍 Python（空）"
         if node.type == N_CHECK:
             want = "出现" if node.expect else "消失"
             return f"检测 等{want}（{node.timeout}s）"

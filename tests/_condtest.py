@@ -11,22 +11,22 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
 
 ensure_dpi_aware()
 
 import numpy as np  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from AutoProject.core.capture import Frame  # noqa: E402
-from AutoProject.core.recognize.evaluator import Evaluator  # noqa: E402
-from AutoProject.core.recognize.logic import (  # noqa: E402
+from AutoFlow.core.capture import Frame  # noqa: E402
+from AutoFlow.core.recognize.evaluator import Evaluator  # noqa: E402
+from AutoFlow.core.recognize.logic import (  # noqa: E402
     ExprError,
     collect_items,
     parse,
     validate,
 )
-from AutoProject.model.nodes import (  # noqa: E402
+from AutoFlow.model.nodes import (  # noqa: E402
     A_CLICK,
     C_COLOR,
     C_TEMPLATE,
@@ -203,8 +203,8 @@ check("empty cond", not evr.evaluate(Condition(), frame, {}).ok)
 print("\n== 5) 框选只写目标项 ==")
 import tempfile  # noqa: E402
 
-from AutoProject.model.workspace import Workspace  # noqa: E402
-from AutoProject.ui.main_window import MainWindow  # noqa: E402
+from AutoFlow.model.workspace import Workspace  # noqa: E402
+from AutoFlow.ui.main_window import MainWindow  # noqa: E402
 
 tmp = pathlib.Path(tempfile.mkdtemp(prefix="ap2cond_"))
 ws = Workspace(tmp)

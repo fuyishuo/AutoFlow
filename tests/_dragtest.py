@@ -10,14 +10,14 @@ import sys
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
 
 ensure_dpi_aware()
 
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QAbstractItemView, QApplication  # noqa: E402
 
-from AutoProject.model.nodes import (  # noqa: E402
+from AutoFlow.model.nodes import (  # noqa: E402
     A_CLICK,
     FlowFile,
     N_ACTION,
@@ -26,7 +26,7 @@ from AutoProject.model.nodes import (  # noqa: E402
     N_LOOP,
     Node,
 )
-from AutoProject.ui.node_list import NodeList  # noqa: E402
+from AutoFlow.ui.node_list import NodeList  # noqa: E402
 
 app = QApplication(sys.argv)
 results: list[tuple[str, bool, str]] = []
@@ -118,8 +118,8 @@ check("drop OnItem of if -> then", res_if is not None and res_if[0] is outer_if.
 
 # 6) FileTree + Workspace.move：拖文件/文件夹换目录 + 自动重写引用
 import tempfile
-from AutoProject.model.workspace import Workspace, WorkspaceError
-from AutoProject.ui.file_tree import FileTree
+from AutoFlow.model.workspace import Workspace, WorkspaceError
+from AutoFlow.ui.file_tree import FileTree
 
 with tempfile.TemporaryDirectory() as td:
     ws = Workspace(root=pathlib.Path(td))
@@ -194,9 +194,9 @@ with tempfile.TemporaryDirectory() as td:
 # 7) 从 FileTree 拖出 .flow 到 NodeList / ScreenView 创建引用流节点
 from PySide6.QtCore import QPoint, QPointF  # noqa: E402
 from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent  # noqa: E402
-from AutoProject.ui.file_tree import FileTree, MIME_TYPE as MIME_FLOW_PATH  # noqa: E402
-from AutoProject.ui.screen_view import ScreenView  # noqa: E402
-from AutoProject.ui.main_window import MainWindow  # noqa: E402
+from AutoFlow.ui.file_tree import FileTree, MIME_TYPE as MIME_FLOW_PATH  # noqa: E402
+from AutoFlow.ui.screen_view import ScreenView  # noqa: E402
+from AutoFlow.ui.main_window import MainWindow  # noqa: E402
 
 with tempfile.TemporaryDirectory() as td7:
     ws7 = Workspace(root=pathlib.Path(td7))

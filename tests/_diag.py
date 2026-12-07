@@ -107,7 +107,7 @@ def main():
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args and args[0] == "--aware":
-        from AutoProject.core.winenv.dpi import ensure_dpi_aware
+        from AutoFlow.core.winenv.dpi import ensure_dpi_aware
 
         mode = ensure_dpi_aware()
         banner(f"B) 先声明 DPI（返回 {mode}），再 import")
@@ -117,7 +117,7 @@ if __name__ == "__main__":
         import mss  # noqa
         import pyautogui  # noqa
         import win32gui  # noqa
-        from AutoProject.core.winenv.dpi import ensure_dpi_aware
+        from AutoFlow.core.winenv.dpi import ensure_dpi_aware
 
         mode = ensure_dpi_aware()
         print(f"  声明结果：{mode}")

@@ -22,7 +22,7 @@ ENV/
 *.tmp
 .order.json
 
-# Personal workspace data (use `python -m AutoProject.seed` to generate sample data)
+# Personal workspace data (use `python -m AutoFlow.seed` to generate sample data)
 AutoData/
 
 # OS

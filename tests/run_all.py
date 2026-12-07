@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""一键运行 AutoProject 回归测试。
+"""一键运行 AutoFlow 回归测试。
 
 用法：
     .venv\\Scripts\\python.exe tests\\run_all.py            # 跑全部纯离屏回归测试（默认）
@@ -39,6 +39,10 @@ OFFSCREEN_SUITES = [
     "_scopelooptest.py",
     "_vartypetest.py",
     "_layouttest.py",
+    "_eliftest.py",
+    "_pythontest.py",
+    "_multiselecttest.py",
+    "_assettest.py",
 ]
 
 DESKTOP_SUITES = [

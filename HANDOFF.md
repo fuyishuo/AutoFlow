@@ -1,4 +1,4 @@
-# AutoProject 项目交接说明
+# AutoFlow 项目交接说明
 
 ## 一句话
 
@@ -7,9 +7,9 @@ Qt 写的自动化流程制作器：Obsidian 式文件树 + 缩进节点列表�
 ## 运行
 
 ```bat
-cd D:\PythonProjects\AutoProject
+cd D:\PythonProjects\AutoFlow
 .venv\Scripts\python.exe -m pip install -r requirements.txt
-.venv\Scripts\python.exe -m AutoProject.seed      :: 生成示例工作区（可选）
+.venv\Scripts\python.exe -m AutoFlow.seed      :: 生成示例工作区（可选）
 .venv\Scripts\python.exe run.py
 ```
 
@@ -64,7 +64,7 @@ Windows 125% 缩放下有两套坐标系。**必须声明 DPI 感知，且在所
 
 ```python
 # main.py 第一行
-from AutoProject.core.winenv.dpi import ensure_dpi_aware
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware
 _DPI_MODE = ensure_dpi_aware()          # Per-Monitor V2
 from PySide6.QtWidgets import QApplication   # 之后才 import
 ```
@@ -79,7 +79,7 @@ from PySide6.QtWidgets import QApplication   # 之后才 import
 ## 代码结构
 
 ```
-AutoProject/
+AutoFlow/
   main.py             入口（DPI 声明在最前）
   run.py              最短启动入口
   seed.py             生成示例工作区
@@ -163,7 +163,7 @@ AutoProject/
 
 当前 50 项全过。
 
-## 与旧 AutoProject 的差异
+## 与旧 AutoFlow 的差异
 
 | 旧 | 新 |
 |---|---|

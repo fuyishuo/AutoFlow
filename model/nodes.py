@@ -29,11 +29,13 @@ N_CHECK = "check"      # 检测：只看不点，断言失败则按 on_fail 处�
 N_BREAK = "break"      # 跳出循环，可指定层数
 N_RETURN = "return"    # 结束当前流并返回 成功(True) / 失败(False)
 N_PRINT = "print"      # 打印信息（支持安全 f-string 插值）
+N_PYTHON = "python"    # Python 代码块（直接读写流程变量与自动化助手）
 
 # ---- 动作子类型 ----
 A_CLICK = "click"
 A_LONGPRESS = "longpress"
 A_WAIT = "wait"
+A_RANDOM_CLICK = "random_click"
 
 # ---- 条件类型（项的类型） ----
 C_COLOR = "color"      # 采样点颜色（该项内所有点全部命中）
@@ -81,6 +83,7 @@ class CondItem:
     tol: int = 40
     # template
     template: str = ""
+    template_rect: Optional[list[int]] = None  # 框选模板时的逻辑矩形 [x, y, w, h]，用于在画面区回显模板框
     search: Optional[list[int]] = None
     threshold: float = 0.8
     # var
@@ -96,6 +99,8 @@ class CondItem:
             d["tol"] = self.tol
         elif self.kind == C_TEMPLATE:
             d["template"] = self.template
+            if self.template_rect:
+                d["template_rect"] = self.template_rect
             d["search"] = self.search
             d["threshold"] = self.threshold
         elif self.kind == C_VAR:
@@ -115,6 +120,8 @@ class CondItem:
             it.tol = int(d.get("tol", 40))
         elif it.kind == C_TEMPLATE:
             it.template = d.get("template", "")
+            tr = d.get("template_rect")
+            it.template_rect = list(tr) if isinstance(tr, list) and len(tr) == 4 else None
             it.search = d.get("search")
             it.threshold = float(d.get("threshold", 0.8))
         elif it.kind == C_VAR:
@@ -343,6 +350,32 @@ class CheckCase:
 
 
 @dataclass
+class IfBranch:
+    """如果节点的一条 elif 分支：独立条件 + 子节点列表 + 备注。"""
+
+    cond: Optional[Condition] = None
+    body: list["Node"] = field(default_factory=list)
+    note: str = ""
+
+    def to_dict(self) -> dict:
+        d: dict[str, Any] = {
+            "cond": self.cond.to_dict() if self.cond else None,
+            "body": [n.to_dict() for n in self.body],
+        }
+        if self.note:
+            d["note"] = self.note
+        return d
+
+    @staticmethod
+    def from_dict(d: dict) -> "IfBranch":
+        return IfBranch(
+            cond=Condition.from_dict(d["cond"]) if d.get("cond") else None,
+            body=[Node.from_dict(x) for x in d.get("body", [])],
+            note=str(d.get("note", "")),
+        )
+
+
+@dataclass
 class Node:
     """一个节点。字段按 type 使用。"""
 
@@ -355,6 +388,8 @@ class Node:
     # action
     action: str = A_CLICK
     point: Optional[list[int]] = None      # [x,y]
+    points: list[list[int]] = field(default_factory=list)  # random_click 固定候选坐标 [[x,y], ...]
+    jitter: int = 0                        # random_click 随机微偏移 ±px
     use_last_hit: bool = False             # True=点击上次检测命中的位置 + offset
     point_expr: str = ""                   # 非空时用表达式计算坐标 (x, y)，如 pt / pts[0] / _mouse
     offset: list[int] = field(default_factory=lambda: [0, 0])
@@ -373,9 +408,13 @@ class Node:
     # print
     message: str = ""          # 打印模板（支持 {变量} / {变量:.0f} / 简单运算）
 
+    # python
+    code: str = ""             # Python 代码块源码
+
     # if
     cond: Optional[Condition] = None
     then: list["Node"] = field(default_factory=list)
+    elifs: list[IfBranch] = field(default_factory=list)
     otherwise: list["Node"] = field(default_factory=list)
 
     # loop
@@ -440,6 +479,17 @@ class Node:
         self.cases.append(c)
         return c
 
+    def add_elif(self, index: Optional[int] = None) -> IfBranch:
+        br = IfBranch(
+            cond=Condition(items=[CondItem(name="项1", kind=C_TEMPLATE)], expr=""),
+            body=[],
+        )
+        if index is None or not (0 <= index <= len(self.elifs)):
+            self.elifs.append(br)
+        else:
+            self.elifs.insert(index, br)
+        return br
+
     def to_dict(self) -> dict:
         d: dict[str, Any] = {
             "id": self.id,
@@ -452,7 +502,13 @@ class Node:
         if self.type == N_ACTION:
             d.update(action=self.action, point=self.point, duration=self.duration,
                      hold=self.hold, seconds=self.seconds)
-            if self.use_last_hit:
+            if self.action == A_RANDOM_CLICK:
+                d["points"] = [[int(p[0]), int(p[1])] for p in self.points if len(p) >= 2]
+                if self.jitter:
+                    d["jitter"] = int(self.jitter)
+                if self.point_expr:
+                    d["point_expr"] = self.point_expr
+            elif self.use_last_hit:
                 d["use_last_hit"] = True
                 d["offset"] = [int(self.offset[0]), int(self.offset[1])] if len(self.offset) >= 2 else [0, 0]
             elif self.point_expr:
@@ -472,9 +528,13 @@ class Node:
             d["return_ok"] = self.return_ok
         elif self.type == N_PRINT:
             d["message"] = self.message
+        elif self.type == N_PYTHON:
+            d["code"] = self.code
         elif self.type == N_IF:
             d["cond"] = self.cond.to_dict() if self.cond else None
             d["then"] = [n.to_dict() for n in self.then]
+            if self.elifs:
+                d["elifs"] = [b.to_dict() for b in self.elifs]
             d["otherwise"] = [n.to_dict() for n in self.otherwise]
         elif self.type == N_LOOP:
             d.update(loop_mode=self.loop_mode, times=self.times, max_loops=self.max_loops,
@@ -517,6 +577,13 @@ class Node:
         if n.type == N_ACTION:
             n.action = d.get("action", A_CLICK)
             n.point = d.get("point")
+            raw_pts = d.get("points") or []
+            n.points = [
+                [int(p[0]), int(p[1])]
+                for p in raw_pts
+                if isinstance(p, (list, tuple)) and len(p) >= 2
+            ]
+            n.jitter = max(0, int(d.get("jitter", 0)))
             n.use_last_hit = bool(d.get("use_last_hit", False))
             n.point_expr = str(d.get("point_expr", "")).strip()
             off = d.get("offset")
@@ -534,9 +601,12 @@ class Node:
             n.return_ok = bool(d.get("return_ok", True))
         elif n.type == N_PRINT:
             n.message = str(d.get("message", ""))
+        elif n.type == N_PYTHON:
+            n.code = str(d.get("code", ""))
         elif n.type == N_IF:
             n.cond = Condition.from_dict(d["cond"]) if d.get("cond") else None
             n.then = [Node.from_dict(x) for x in d.get("then", [])]
+            n.elifs = [IfBranch.from_dict(x) for x in d.get("elifs", [])]
             n.otherwise = [Node.from_dict(x) for x in d.get("otherwise", [])]
         elif n.type == N_LOOP:
             n.loop_mode = d.get("loop_mode", L_TIMES)

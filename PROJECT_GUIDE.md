@@ -1,4 +1,4 @@
-# AutoProject 项目手册
+# AutoFlow 项目手册
 
 > 一份从“怎么用”到“代码怎么写的”的完整说明。
 > 目标读者：接手这个项目的人（或 AI）。
@@ -24,9 +24,9 @@
 ## 二、运行前准备
 
 ```bat
-cd D:\PythonProjects\AutoProject
+cd D:\PythonProjects\AutoFlow
 .venv\Scripts\python.exe -m pip install -r requirements.txt
-.venv\Scripts\python.exe -m AutoProject.seed     :: 生成示例工作区（可选）
+.venv\Scripts\python.exe -m AutoFlow.seed     :: 生成示例工作区（可选）
 .venv\Scripts\python.exe run.py
 ```
 
@@ -56,7 +56,7 @@ cd D:\PythonProjects\AutoProject
 `main.py` 最顶部：
 
 ```python
-from AutoProject.core.winenv.dpi import ensure_dpi_aware
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware
 _DPI_MODE = ensure_dpi_aware()          # 必须在 import PySide6 之前
 from PySide6.QtWidgets import QApplication   # 之后
 ```
@@ -172,7 +172,7 @@ tests/    回归测试与诊断脚本
 **铁律：`core` 和 `model` 不 import Qt；`ui` 不碰底层执行引擎细节。**
 
 ```
-AutoProject/
+AutoFlow/
   main.py                 入口（DPI 声明必须在所有库之前）
   run.py                  最短启动入口
   seed.py                 生成示例工作区
@@ -213,7 +213,7 @@ AutoProject/
 ## 八、测试
 
 ```bat
-cd D:\PythonProjects\AutoProject
+cd D:\PythonProjects\AutoFlow
 .venv\Scripts\python.exe tests\run_all.py          :: 一键跑全部 13 个离屏回归测试
 .venv\Scripts\python.exe tests\run_all.py --all    :: 连同依赖真实桌面/注册表的 3 个测试一起跑
 ```

@@ -11,15 +11,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
 
-from AutoProject.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
+from AutoFlow.core.winenv.dpi import ensure_dpi_aware  # noqa: E402
 
 ensure_dpi_aware()
 
 import numpy as np  # noqa: E402
 
-from AutoProject.core.capture import Frame  # noqa: E402
-from AutoProject.core.engine import Engine, _Ctx  # noqa: E402
-from AutoProject.model.nodes import (  # noqa: E402
+from AutoFlow.core.capture import Frame  # noqa: E402
+from AutoFlow.core.engine import Engine, _Ctx  # noqa: E402
+from AutoFlow.model.nodes import (  # noqa: E402
     A_CLICK,
     A_WAIT,
     L_TIMES,
@@ -28,7 +28,7 @@ from AutoProject.model.nodes import (  # noqa: E402
     N_LOOP,
     Node,
 )
-from AutoProject.model.workspace import Workspace  # noqa: E402
+from AutoFlow.model.workspace import Workspace  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
 
@@ -47,7 +47,7 @@ class FakeGrabber:
 
 def run(nodes):
     evs = []
-    ws = Workspace(root=pathlib.Path("AutoProject/AutoData"))
+    ws = Workspace(root=pathlib.Path("AutoFlow/AutoData"))
     e = Engine(ws, hook=evs.append)
     e._grabber = FakeGrabber()
     ctx = _Ctx(win=None, variables={})
@@ -116,7 +116,7 @@ check("超限不报错", err is None, str(err))
 
 # ---------------- 6) until 模式里的 break ----------------
 print("\n== 6) until 里的 break ==")
-from AutoProject.model.nodes import C_VAR, CondItem, Condition  # noqa: E402
+from AutoFlow.model.nodes import C_VAR, CondItem, Condition  # noqa: E402
 
 never = Condition(items=[CondItem(name="项1", kind=C_VAR, var="x", op="==", value=1)],
                   expr="项1")

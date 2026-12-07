@@ -194,7 +194,13 @@ class Evaluator:
         if name in self._template_cache:
             return self._template_cache[name]
         p = self.assets_dir / name
-        img = cv2.imread(str(p), cv2.IMREAD_COLOR) if p.exists() else None
+        if p.exists():
+            import numpy as np
+
+            data = np.frombuffer(p.read_bytes(), dtype=np.uint8)
+            img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+        else:
+            img = None
         self._template_cache[name] = img
         return img
 
