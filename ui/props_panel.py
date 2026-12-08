@@ -12,7 +12,7 @@ import re
 from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPixmap, QSyntaxHighlighter, QTextCharFormat
+from PySide6.QtGui import QColor, QFont, QImage, QPixmap, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -609,10 +609,10 @@ class _VarPickerRow(QWidget):
                     act.triggered.connect(lambda _=False, tok=b.name: self._apply_choice(tok))
 
             menu.addSeparator()
-            sec_loop = menu.addAction("── 内置变量（循环与时间） ──")
+            sec_loop = menu.addAction("── 内置变量（循环、时间与状态） ──")
             sec_loop.setEnabled(False)
             for b in BUILTIN_VARS:
-                if b.group in ("loop", "time"):
+                if b.group in ("loop", "time", "status"):
                     act = menu.addAction(f"{b.name}    — {b.desc}")
                     act.setData(b.name)
                     act.triggered.connect(lambda _=False, tok=b.name: self._apply_choice(tok))
@@ -684,6 +684,9 @@ class PropsPanel(QWidget):
         self._active_cond = None
         self._ws = None
         self._flow_provider: Optional[Callable[[], tuple[object, tuple[object, ...]]]] = None
+        self._frame_provider: Optional[Callable[[], object]] = None
+        self._ocr_reader = None
+        self._read_preview_updater: Optional[Callable[[], None]] = None
         self._cond_list_widget: Optional[QListWidget] = None
         self._cond_items_ref: Optional[list[CondItem]] = None
         self._note_edit: Optional[QLineEdit] = None
@@ -728,6 +731,18 @@ class PropsPanel(QWidget):
     def set_flow_provider(self, provider: Callable[[], tuple[object, tuple[object, ...]]]) -> None:
         """注入获取 (当前打开 FlowFile, 所有已打开标签页 FlowFile 元组) 的回调，供变量选择器实时扫描。"""
         self._flow_provider = provider
+
+    def set_frame_provider(self, provider: Callable[[], object]) -> None:
+        """注入获取当前画面 Frame 的回调，供 OCR 旋转预览与实时测试识别使用。"""
+        self._frame_provider = provider
+
+    def refresh_frame_preview(self) -> None:
+        """抓取新画面后刷新当前节点的画面预览（如读取数字节点的旋转预览）。"""
+        if self._read_preview_updater is not None:
+            try:
+                self._read_preview_updater()
+            except RuntimeError:
+                self._read_preview_updater = None
 
     def available_user_vars(self) -> tuple[list[str], list[str]]:
         """返回 (当前流局部变量列表, 工作区及打开流中的 g.* 全局变量列表)。"""
@@ -796,6 +811,7 @@ class PropsPanel(QWidget):
         self._case_note_edit = None
         self._cond_list_widget = None
         self._cond_items_ref = None
+        self._read_preview_updater = None
         # 若当前焦点在即将被销毁的子控件上，先把焦点留在面板容器上，防止 Qt 把焦点转移到节点树第一行
         fw = self.focusWidget()
         if fw is not None and self._body.isAncestorOf(fw):
@@ -833,6 +849,12 @@ class PropsPanel(QWidget):
         wrap_lay.setSpacing(8)
 
         # ---- 卡片 1：基础设置（启用 + 失败行为合并同行，备注单行） ----
+        _BUSINESS_FAIL_HINTS = {
+            N_CHECK: "仅在检测超时未命中时触发；模板缺失或表达式语法错会直接报错停止",
+            N_CALL: "仅在子流返回失败时触发；文件缺失或循环引用会直接报错停止",
+            N_READ: "仅在区域内未读到数字时触发；未设区域/变量或 OCR 异常会直接报错停止",
+            N_PYTHON: "仅在代码主动调用 fail() 时触发；语法错或未捕获异常会直接报错停止",
+        }
         px = self._font_size
         base_card = _SectionCard("基础设置", "#cbd5e1", "#f8fafc", "#475569", font_px=px)
         top_row = QHBoxLayout()
@@ -842,27 +864,39 @@ class PropsPanel(QWidget):
         chk = QCheckBox("启用")
         chk.setChecked(n.enabled)
         chk.stateChanged.connect(lambda _=0: self._set("enabled", chk.isChecked()))
-
-        cb_fail = QComboBox()
-        cb_fail.addItem("失败则返回失败（子流）", "return_false")
-        cb_fail.addItem("失败则停止", "stop")
-        cb_fail.addItem("失败则跳过", "skip")
-        cb_fail.setCurrentIndex(max(0, cb_fail.findData(n.on_fail)))
-
-        def _on_fail_changed(_=0):
-            val = cb_fail.currentData()
-            need_rebuild = False
-            if n.type == N_CALL and val == "return_false" and not n.fail_on_false:
-                n.fail_on_false = True
-                need_rebuild = True
-            self._set("on_fail", val)
-            if need_rebuild:
-                self._rebuild()
-
-        cb_fail.currentIndexChanged.connect(_on_fail_changed)
         top_row.addWidget(chk, 0)
-        top_row.addWidget(cb_fail, 1)
+
+        fail_hint_text = _BUSINESS_FAIL_HINTS.get(n.type)
+        if fail_hint_text is not None:
+            cb_fail = QComboBox()
+            cb_fail.addItem("失败则返回失败（子流）", "return_false")
+            cb_fail.addItem("失败则停止", "stop")
+            cb_fail.addItem("失败则跳过", "skip")
+            cb_fail.setCurrentIndex(max(0, cb_fail.findData(n.on_fail)))
+
+            def _on_fail_changed(_=0):
+                val = cb_fail.currentData()
+                need_rebuild = False
+                if n.type == N_CALL and val == "return_false" and not n.fail_on_false:
+                    n.fail_on_false = True
+                    need_rebuild = True
+                self._set("on_fail", val)
+                if need_rebuild:
+                    self._rebuild()
+
+            cb_fail.currentIndexChanged.connect(_on_fail_changed)
+            top_row.addWidget(cb_fail, 1)
+        else:
+            top_row.addStretch(1)
         base_card.vbox.addLayout(top_row)
+
+        if fail_hint_text is not None:
+            lbl_fhint = QLabel(fail_hint_text)
+            lbl_fhint.setWordWrap(True)
+            lbl_fhint.setStyleSheet(
+                f"color: #64748b; font-size: {max(10, px - 1)}px; background: transparent;"
+            )
+            base_card.vbox.addWidget(lbl_fhint)
 
         note_row = QHBoxLayout()
         note_row.setContentsMargins(0, 0, 0, 0)
@@ -1983,6 +2017,7 @@ class PropsPanel(QWidget):
         form.addRow("返回结果", cb)
         form.addRow("", QLabel(
             "在子流中执行时，立刻结束该子流并把结果返回给调用方；\n"
+            "返回失败时，上方「备注」会自动作为失败原因传给父流并写入 {_last_error}。\n"
             "在顶层流中执行时，结束整个流程。"
         ))
 
@@ -2061,6 +2096,10 @@ class PropsPanel(QWidget):
         form.addRow(tip)
 
     def _build_read(self, n: Node, form: QFormLayout) -> None:
+        import cv2
+        import numpy as np
+        from ..core.recognize.ocr import DigitReader, OcrError, crop_region, rotate_image
+
         vp = _VarPickerRow(
             self,
             n.var,
@@ -2074,6 +2113,187 @@ class PropsPanel(QWidget):
         b = QPushButton("在画面上框选数字区域")
         b.clicked.connect(lambda: self.pick_rect_requested.emit(n))
         form.addRow("", b)
+
+        # ---- 旋转角度：4 个常用 90° 快捷按钮 + 自定义角度 (-180° ~ 180°) ----
+        px = self._font_size
+        rot_wrap = QWidget()
+        rot_wrap.setStyleSheet("background: transparent;")
+        rot_v = QVBoxLayout(rot_wrap)
+        rot_v.setContentsMargins(0, 0, 0, 0)
+        rot_v.setSpacing(6)
+
+        presets = [
+            (0, "0°", "不旋转"),
+            (-90, "↺90°", "逆时针旋转 90°（常用于竖屏镜像中的横屏游戏）"),
+            (90, "↻90°", "顺时针旋转 90°"),
+            (180, "180°", "上下颠倒旋转 180°"),
+        ]
+        preset_row = QWidget()
+        preset_row.setStyleSheet("background: transparent;")
+        pfl = _FlowLayout(preset_row, margin=0, hspacing=5, vspacing=4)
+        preset_btns: list[tuple[int, QPushButton]] = []
+
+        sp_rot = QSpinBox()
+        sp_rot.setRange(-180, 180)
+        sp_rot.setSuffix("°")
+        sp_rot.setValue(int(n.rotate))
+        sp_rot.setToolTip("自定义旋转角度：正数 = 顺时针，负数 = 逆时针，0° = 不旋转")
+        sp_rot.setFixedWidth(max(78, int(px * 6.5)))
+
+        def _sync_preset_styles(deg: int) -> None:
+            for p_deg, btn in preset_btns:
+                active = (deg == p_deg)
+                if active:
+                    btn.setStyleSheet(
+                        f"QPushButton {{ background: #059669; color: #ffffff; "
+                        f"border: 1.5px solid #059669; border-radius: 11px; "
+                        f"padding: 2px 9px; font-weight: 600; font-size: {px}px; }}"
+                    )
+                else:
+                    btn.setStyleSheet(
+                        f"QPushButton {{ background: #ffffff; color: #334155; "
+                        f"border: 1px solid #cbd5e1; border-radius: 11px; "
+                        f"padding: 2px 9px; font-weight: 500; font-size: {px}px; }}"
+                        f"QPushButton:hover {{ background: #d1fae5; border-color: #059669; color: #0f172a; }}"
+                    )
+
+        # ---- 实时旋转裁切预览 ----
+        preview_lbl = QLabel()
+        preview_lbl.setAlignment(Qt.AlignCenter)
+        preview_lbl.setMinimumHeight(76)
+        preview_lbl.setMaximumHeight(140)
+        preview_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        preview_lbl.setStyleSheet(
+            "QLabel { background: #1e293b; color: #94a3b8; "
+            "border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px; }"
+        )
+
+        result_lbl = QLabel("")
+        result_lbl.setWordWrap(True)
+        result_lbl.setStyleSheet(f"color: #64748b; font-size: {max(10, px - 1)}px; background: transparent;")
+
+        def _update_preview() -> None:
+            frame = self._frame_provider() if self._frame_provider is not None else None
+            if frame is None or not n.region:
+                preview_lbl.setPixmap(QPixmap())
+                preview_lbl.setText(
+                    "请先在画面区框选数字区域" if not n.region else "抓取当前画面后可实时预览旋转效果"
+                )
+                return
+            crop = crop_region(frame, tuple(n.region))
+            if crop is None or crop.size == 0:
+                preview_lbl.setPixmap(QPixmap())
+                preview_lbl.setText("区域超出当前画面范围")
+                return
+            rotated = rotate_image(crop, n.rotate)
+            rgb = np.ascontiguousarray(cv2.cvtColor(rotated, cv2.COLOR_BGR2RGB))
+            h, w = rgb.shape[:2]
+            qimg = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888)
+            pm = QPixmap.fromImage(qimg)
+            # 适当放大过小的数字切片，便于肉眼确认是否摆正
+            target_w = max(140, min(260, preview_lbl.width() - 12))
+            target_h = 116
+            scaled = pm.scaled(target_w, target_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            preview_lbl.setText("")
+            preview_lbl.setPixmap(scaled)
+
+        self._read_preview_updater = _update_preview
+
+        def _apply_rotate(deg: int, *, coalesce: bool = False) -> None:
+            deg = int(deg)
+            if deg == -180:
+                deg = 180
+            n.rotate = deg
+            if sp_rot.value() != deg:
+                sp_rot.blockSignals(True)
+                sp_rot.setValue(deg)
+                sp_rot.blockSignals(False)
+            _sync_preset_styles(deg)
+            _update_preview()
+            result_lbl.setText("")
+            self._emit_changed("rotate" if coalesce else None)
+
+        for p_deg, p_label, p_tip in presets:
+            bp = _make_pill(
+                p_label,
+                active=(int(n.rotate) == p_deg),
+                accent_hex="#059669",
+                fill_hex="#d1fae5",
+                tooltip=p_tip,
+                font_px=px,
+            )
+            bp.clicked.connect(lambda _=0, d=p_deg: _apply_rotate(d, coalesce=False))
+            preset_btns.append((p_deg, bp))
+            pfl.addWidget(bp)
+
+        custom_row = QHBoxLayout()
+        custom_row.setContentsMargins(0, 0, 0, 0)
+        custom_row.setSpacing(6)
+        lbl_custom = QLabel("自定义：")
+        lbl_custom.setStyleSheet("color: #475569; background: transparent;")
+        lbl_hint = QLabel("负=逆时针 / 正=顺时针")
+        lbl_hint.setStyleSheet(f"color: #94a3b8; font-size: {max(10, px - 1)}px; background: transparent;")
+        custom_row.addWidget(lbl_custom)
+        custom_row.addWidget(sp_rot)
+        custom_row.addWidget(lbl_hint, 1)
+
+        sp_rot.valueChanged.connect(lambda v: _apply_rotate(v, coalesce=True))
+
+        rot_v.addWidget(preset_row)
+        rot_v.addLayout(custom_row)
+        form.addRow("旋转角度", rot_wrap)
+        form.addRow("旋转预览", preview_lbl)
+
+        # ---- 一键测试识别 ----
+        test_row = QHBoxLayout()
+        test_row.setContentsMargins(0, 0, 0, 0)
+        test_row.setSpacing(8)
+        btn_test = QPushButton("🔍 测试识别")
+        btn_test.setStyleSheet(
+            f"QPushButton {{ background: #ecfdf5; color: #047857; "
+            f"border: 1px solid #10b981; border-radius: 5px; "
+            f"padding: 4px 10px; font-weight: 600; font-size: {px}px; }}"
+            f"QPushButton:hover {{ background: #d1fae5; }}"
+        )
+
+        def _run_ocr_test() -> None:
+            frame = self._frame_provider() if self._frame_provider is not None else None
+            if frame is None:
+                result_lbl.setStyleSheet(f"color: #d97706; font-size: {px}px; background: transparent;")
+                result_lbl.setText("⚠ 请先点「抓取当前画面」")
+                return
+            if not n.region:
+                result_lbl.setStyleSheet(f"color: #d97706; font-size: {px}px; background: transparent;")
+                result_lbl.setText("⚠ 请先框选数字区域")
+                return
+            _update_preview()
+            try:
+                if self._ocr_reader is None:
+                    self._ocr_reader = DigitReader()
+                val = self._ocr_reader.read_digits(frame, tuple(n.region), rotate=n.rotate)
+            except OcrError as e:
+                result_lbl.setStyleSheet(f"color: #dc2626; font-size: {px}px; background: transparent;")
+                result_lbl.setText(f"❌ {e}")
+                return
+            except Exception as e:
+                result_lbl.setStyleSheet(f"color: #dc2626; font-size: {px}px; background: transparent;")
+                result_lbl.setText(f"❌ 识别出错：{e}")
+                return
+            if val is None:
+                result_lbl.setStyleSheet(f"color: #d97706; font-size: {px}px; background: transparent;")
+                result_lbl.setText("⚠ 未识别到数字（试试调旋转角度或放大框选区）")
+            else:
+                result_lbl.setStyleSheet(
+                    f"color: #059669; font-weight: 600; font-size: {px}px; background: transparent;"
+                )
+                result_lbl.setText(f"✅ 识别结果：{val}")
+
+        btn_test.clicked.connect(_run_ocr_test)
+        test_row.addWidget(btn_test, 0)
+        test_row.addWidget(result_lbl, 1)
+        form.addRow("", test_row)
+
+        _update_preview()
 
     def _build_set(self, n: Node, form: QFormLayout) -> None:
         vp_var = _VarPickerRow(

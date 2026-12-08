@@ -18,6 +18,7 @@ import time
 import types
 from dataclasses import dataclass, field
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ..model.nodes import (
@@ -47,7 +48,7 @@ from ..model.workspace import Workspace
 from . import control
 from .capture import Frame, Grabber
 from .format_msg import format_fstring
-from .recognize.evaluator import Evaluator
+from .recognize.evaluator import CondConfigError, Evaluator
 from .recognize.ocr import DigitReader, OcrError
 from .vars import BUILTIN_NAMES, build_builtin_env, eval_expr, exec_set_op, merge_eval_env
 from .winenv.window import (
@@ -74,15 +75,21 @@ class LoopBreak(Exception):
 
 
 class FlowReturn(Exception):
-    """结束当前流并返回布尔值（成功/失败）。"""
+    """结束当前流并返回布尔值（成功/失败），可选附带失败原因。"""
 
-    def __init__(self, ok: bool = True) -> None:
+    def __init__(self, ok: bool = True, reason: str = "") -> None:
         self.ok = bool(ok)
-        super().__init__("返回成功" if self.ok else "返回失败")
+        self.reason = str(reason or "").strip()
+        msg = "返回成功" if self.ok else (f"返回失败：{self.reason}" if self.reason else "返回失败")
+        super().__init__(msg)
+
+
+class StepFailed(RuntimeError):
+    """业务/上层不匹配（检测超时、OCR 未读到数字、子流返回失败、Python 主动 fail），走节点失败行为。"""
 
 
 class RunError(RuntimeError):
-    """节点执行失败（未命中 / 引用缺失 / 模板缺失等）。"""
+    """硬错误（语法/配置/代码/引用缺失/环境错误等），永远直接报错停止，不走 on_fail。"""
 
 
 @dataclass
@@ -123,6 +130,7 @@ class _Ctx:
     loop_depth: int = 0
     call_stack: list[str] = field(default_factory=list)
     last_hit_point: Optional[tuple[int, int]] = None
+    last_error: str = ""
 
     def get_var(self, name: str, default: Any = 0.0) -> Any:
         is_global, key = _split_var_scope(name)
@@ -227,16 +235,22 @@ class Engine:
         except control.FailSafeException:
             self._emit(Event("stopped", text="已触发 (0, 0) 紧急保护，流程已停止"))
         except FlowReturn as r:
-            self._emit(Event("done", text=f"运行结束（返回{'成功' if r.ok else '失败'}）"))
+            if r.ok:
+                self._emit(Event("done", text="运行结束（返回成功）"))
+            else:
+                tail = f"：{r.reason}" if r.reason else ""
+                self._emit(Event("done", text=f"运行结束（返回失败{tail}）"))
         except LoopBreak as b:
             self._emit(Event(
                 "log",
                 text=f"跳出循环的层数超过实际嵌套（还剩 {b.levels} 层），已跳到最外层",
             ))
-        except (WindowError, RunError, OcrError) as e:
-            self._emit(Event("error", text=str(e)))
+        except StepFailed as e:
+            self._emit(Event("error", text=f"[业务失败] {e}"))
+        except (WindowError, RunError, OcrError, CondConfigError) as e:
+            self._emit(Event("error", text=f"[硬错误] {e}"))
         except Exception as e:  # 兜底
-            self._emit(Event("error", text=f"内部错误：{e!r}"))
+            self._emit(Event("error", text=f"[硬错误] 内部错误：{e!r}"))
         finally:
             if self._grabber:
                 self._grabber.close()
@@ -278,6 +292,19 @@ class Engine:
                 return
             raise
 
+    def _node_desc(self, node: Node) -> str:
+        """节点可读描述（带 # 备注，便于在失败/报错详情中快速定位）。"""
+        base = self._label(node)
+        note = (node.note or "").strip()
+        return f"{base} # {note}" if note else base
+
+    @staticmethod
+    def _flow_tag(ctx: _Ctx) -> str:
+        if not ctx.call_stack:
+            return ""
+        name = Path(ctx.call_stack[-1]).name
+        return f"[{name}] "
+
     def _run_nodes_inner(self, nodes: list[Node], ctx: _Ctx, depth: int) -> None:
         for node in nodes:
             self._check()
@@ -288,14 +315,24 @@ class Engine:
                 self._run_node(node, ctx, depth)
             except (StopRequested, control.FailSafeException, LoopBreak, FlowReturn):
                 raise
-            except Exception as e:
+            except StepFailed as e:
+                # 只有业务/上层不匹配才走节点失败行为（stop / skip / return_false）
+                detail = f"{self._flow_tag(ctx)}{self._node_desc(node)}：{e}"
+                ctx.last_error = detail
                 if node.on_fail == "skip":
-                    self._log(f"跳过（{e}）：{self._label(node)}")
+                    self._log(f"[业务失败→跳过] {detail}")
                     continue
                 if node.on_fail == "return_false":
-                    self._log(f"失败并返回失败（{e}）：{self._label(node)}")
-                    raise FlowReturn(False) from e
-                raise RunError(f"{self._label(node)} 失败：{e}") from e
+                    self._log(f"[业务失败→返回失败] {detail}")
+                    raise FlowReturn(False, reason=detail) from e
+                raise StepFailed(detail) from e
+            except Exception as e:
+                # 语法/配置/代码/环境等硬错误永远直接报错停止，绝不被 on_fail 吞掉
+                if isinstance(e, RunError) and getattr(e, "_tagged", False):
+                    raise
+                err = RunError(f"{self._flow_tag(ctx)}{self._node_desc(node)}：{e}")
+                err._tagged = True  # type: ignore[attr-defined]
+                raise err from e
 
     def _run_node(self, node: Node, ctx: _Ctx, depth: int) -> None:
         if node.type == N_ACTION:
@@ -317,7 +354,11 @@ class Engine:
         elif node.type == N_BREAK:
             raise LoopBreak(max(1, int(node.levels)))
         elif node.type == N_RETURN:
-            raise FlowReturn(node.return_ok)
+            reason = ""
+            if not node.return_ok:
+                note = (node.note or "").strip()
+                reason = f"{self._flow_tag(ctx)}{note}" if note else f"{self._flow_tag(ctx)}手动返回失败"
+            raise FlowReturn(node.return_ok, reason=reason)
         elif node.type == N_PRINT:
             self._do_print(node, ctx, depth)
         elif node.type == N_PYTHON:
@@ -330,6 +371,7 @@ class Engine:
             frame=frame,
             win=ctx.win,
             last_hit_point=ctx.last_hit_point,
+            last_error=ctx.last_error,
         )
 
     def _do_action(self, node: Node, ctx: _Ctx) -> None:
@@ -415,14 +457,23 @@ class Engine:
 
         ctx.call_stack.append(key)
         ok = True
+        fail_reason = ""
         try:
             self._run_nodes(flow.nodes, child_ctx, depth + 1)
         except FlowReturn as r:
             ok = r.ok
+            fail_reason = r.reason
         finally:
             ctx.call_stack.pop()
 
-        self._log(f"调用 {node.ref} 返回{'成功' if ok else '失败'}")
+        if ok:
+            ctx.last_error = ""
+            self._log(f"调用 {node.ref} 返回成功")
+        else:
+            ctx.last_error = fail_reason or f"子流返回失败：{node.ref}"
+            tail = f"（{fail_reason}）" if fail_reason else ""
+            self._log(f"调用 {node.ref} 返回失败{tail}")
+
         if node.result_var:
             res_val = 1.0 if ok else 0.0
             ctx.set_var(node.result_var, res_val)
@@ -435,7 +486,8 @@ class Engine:
             if node.otherwise:
                 self._run_nodes(node.otherwise, ctx, depth + 1)
             if node.fail_on_false:
-                raise RunError(f"子流返回失败：{node.ref}")
+                msg = f"子流 {node.ref} 返回失败（{fail_reason}）" if fail_reason else f"子流返回失败：{node.ref}"
+                raise StepFailed(msg)
 
     def _do_check(self, node: Node, ctx: _Ctx, depth: int) -> None:
         """检测节点（多路分支选择）：只看不点。
@@ -514,12 +566,12 @@ class Engine:
                     self._log(f"检测超时（{node.timeout}s），执行「超时」分支")
                     self._run_nodes(node.otherwise, ctx, depth + 1)
                     if node.fail_on_timeout:
-                        raise RunError(f"检测失败：{node.timeout}s 内未命中任何情况")
+                        raise StepFailed(f"检测超时：{node.timeout}s 内未命中任何情况")
                     return
                 want = "出现" if cases[0].expect else "消失"
                 self._log(f"检测超时：等了 {node.timeout}s 仍未{want}")
-                raise RunError(
-                    f"检测失败：{node.timeout}s 内未等到条件{want}"
+                raise StepFailed(
+                    f"检测超时：{node.timeout}s 内未等到条件{want}"
                     + (f"（{last_res.detail}）" if last_res and last_res.detail else "")
                 )
 
@@ -689,9 +741,9 @@ class Engine:
             self._ocr = DigitReader()
 
         frame = self._grab(ctx)
-        val = self._ocr.read_digits(frame, tuple(node.region))
+        val = self._ocr.read_digits(frame, tuple(node.region), rotate=node.rotate)
         if val is None:
-            raise RunError(f"OCR 没读到数字（{var_name}）")
+            raise StepFailed(f"OCR 没读到数字（{var_name}）")
         ctx.set_var(var_name, float(val))
         self._log(f"{var_name} = {val}")
 
@@ -795,13 +847,13 @@ class Engine:
             self._sleep(float(seconds))
 
         def _py_fail(reason: str = "Python 代码触发失败") -> None:
-            raise RunError(str(reason))
+            raise StepFailed(str(reason))
 
         def _py_break_loop(levels: int = 1) -> None:
             raise LoopBreak(max(1, int(levels)))
 
-        def _py_return_flow(ok: bool = True) -> None:
-            raise FlowReturn(bool(ok))
+        def _py_return_flow(ok: bool = True, reason: str = "") -> None:
+            raise FlowReturn(bool(ok), reason=str(reason or ""))
 
         injected_keys = {
             "g", "print", "click", "long_press", "wait", "grab",
@@ -826,7 +878,7 @@ class Engine:
         try:
             compiled = compile(node.code, f"<python:{node.id}>", "exec")
             exec(compiled, ns, ns)
-        except (StopRequested, LoopBreak, FlowReturn, RunError):
+        except (StopRequested, LoopBreak, FlowReturn, StepFailed, RunError):
             raise
         except Exception as e:
             raise RunError(f"Python 执行错误：{type(e).__name__}: {e}") from None

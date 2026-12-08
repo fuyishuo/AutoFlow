@@ -51,6 +51,7 @@ BUILTIN_VARS: tuple[BuiltinVarSpec, ...] = (
     BuiltinVarSpec("_n", "循环总次数 / 上限 / 列表长度", "loop"),
     BuiltinVarSpec("now", "当前时间字符串 (HH:MM:SS)", "time"),
     BuiltinVarSpec("_ts", "当前时间戳（秒）", "time"),
+    BuiltinVarSpec("_last_error", "最近一次业务失败或子流返回失败的原因", "status"),
 )
 
 BUILTIN_NAMES: frozenset[str] = frozenset(b.name for b in BUILTIN_VARS)
@@ -157,6 +158,7 @@ def build_builtin_env(
     win: Any = None,
     last_hit_point: Optional[tuple[int, int]] = None,
     mouse_screen_pos: Optional[tuple[int, int]] = None,
+    last_error: str = "",
 ) -> dict[str, Any]:
     """构建当前时刻的只读内置变量字典。"""
     sx, sy = mouse_screen_pos if mouse_screen_pos is not None else get_mouse_screen_pos()
@@ -192,6 +194,7 @@ def build_builtin_env(
         "_win_h": wh,
         "now": time.strftime("%H:%M:%S"),
         "_ts": time.time(),
+        "_last_error": str(last_error or ""),
     }
     if hit_tuple is not None:
         env["_hit_x"] = hit_tuple[0]

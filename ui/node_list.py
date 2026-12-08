@@ -59,6 +59,7 @@ ROLE_LIST = Qt.UserRole + 2   # 该节点所属的 Node 列表的身份标记
 ROLE_ANCHOR = Qt.UserRole + 3  # 分支容器锚点（then/else/body 的头行）
 ROLE_CHECK_CASE = Qt.UserRole + 4  # 检测节点的情况分支锚点：(check_node, case_index)
 ROLE_SPACER = Qt.UserRole + 5      # 底部滚动留白空行（不可选中，itemAt 视为 None）
+ROLE_BRANCH_KEY = Qt.UserRole + 6  # 分支锚点稳定标识：(parent_node_id, branch_key)，用于 reload 保留展开/折叠状态
 BOTTOM_SPACER_ROWS = 6
 
 # 按节点功能大类配色：(外框颜色, 内部淡色填充)
@@ -571,6 +572,52 @@ class NodeList(QTreeWidget):
 
         return walk(self.invisibleRootItem())
 
+    def _snapshot_expand_state(self) -> dict[tuple, bool]:
+        """采集当前节点树里所有节点与分支锚点的展开/折叠状态。"""
+        state: dict[tuple, bool] = {}
+
+        def walk(parent: QTreeWidgetItem) -> None:
+            for i in range(parent.childCount()):
+                ch = parent.child(i)
+                if ch.data(0, ROLE_SPACER):
+                    continue
+                n = ch.data(0, ROLE_NODE)
+                if n is not None:
+                    state[("node", n.id)] = ch.isExpanded()
+                else:
+                    bk = ch.data(0, ROLE_BRANCH_KEY)
+                    if bk is not None:
+                        state[("branch", bk)] = ch.isExpanded()
+                walk(ch)
+
+        walk(self.invisibleRootItem())
+        return state
+
+    def _restore_expand_state(self, state: dict[tuple, bool]) -> None:
+        """按采集的快照恢复所有已知节点与分支锚点的展开/折叠状态。"""
+        if not state:
+            return
+
+        def walk(parent: QTreeWidgetItem) -> None:
+            for i in range(parent.childCount()):
+                ch = parent.child(i)
+                if ch.data(0, ROLE_SPACER):
+                    continue
+                n = ch.data(0, ROLE_NODE)
+                if n is not None:
+                    k = ("node", n.id)
+                    if k in state:
+                        ch.setExpanded(state[k])
+                else:
+                    bk = ch.data(0, ROLE_BRANCH_KEY)
+                    if bk is not None:
+                        k = ("branch", bk)
+                        if k in state:
+                            ch.setExpanded(state[k])
+                walk(ch)
+
+        walk(self.invisibleRootItem())
+
     def reload(self) -> None:
         current_id = None
         current_case: Optional[tuple[str, int]] = None
@@ -587,6 +634,10 @@ class NodeList(QTreeWidget):
                 n = it.data(0, ROLE_NODE)
                 current_id = n.id if n else None
 
+        expand_state = self._snapshot_expand_state()
+        vscroll = self.verticalScrollBar().value()
+        hscroll = self.horizontalScrollBar().value()
+
         self.blockSignals(True)
         self._anchors.clear()
         self._check_cases.clear()
@@ -595,12 +646,15 @@ class NodeList(QTreeWidget):
         if self.flow:
             self._fill(self.invisibleRootItem(), self.flow.nodes, 0)
             self._append_bottom_spacers()
+        self._restore_expand_state(expand_state)
         if current_case is not None:
             self.select_check_case(current_case[0], current_case[1])
         elif current_elif is not None:
             self.select_if_elif(current_elif[0], current_elif[1])
         elif current_id:
             self.select_node(current_id)
+        self.verticalScrollBar().setValue(vscroll)
+        self.horizontalScrollBar().setValue(hscroll)
         self.blockSignals(False)
         self.viewport().update()
 
@@ -670,9 +724,9 @@ class NodeList(QTreeWidget):
             )
             self.setItemWidget(item, 0, row)
             if n.type == N_IF:
-                self._branch(item, "then", n.then, depth + 1)
+                self._branch(item, "then", n.then, depth + 1, branch_key=(n.id, "then"))
                 for ei, br in enumerate(n.elifs):
-                    head = self._branch(item, f"elif {ei + 1}", br.body, depth + 1)
+                    head = self._branch(item, f"elif {ei + 1}", br.body, depth + 1, branch_key=(n.id, "elif", ei))
                     head.setFlags(head.flags() | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled)
                     head_text = head.text(0)
                     head.setText(0, "")
@@ -686,14 +740,19 @@ class NodeList(QTreeWidget):
                         label_color="" if configured else "#a8a8a8",
                     )
                     self.setItemWidget(head, 0, elif_row)
-                self._branch(item, "else", n.otherwise, depth + 1)
+                self._branch(item, "else", n.otherwise, depth + 1, branch_key=(n.id, "else"))
             elif n.type == N_LOOP:
-                self._branch(item, "body", n.body, depth + 1)
-                self._branch(item, "达到上限", n.max_body, depth + 1)
-                self._branch(item, "跳出后", n.break_body, depth + 1)
+                self._branch(item, "body", n.body, depth + 1, branch_key=(n.id, "body"))
+                self._branch(item, "达到上限", n.max_body, depth + 1, branch_key=(n.id, "max_body"))
+                self._branch(item, "跳出后", n.break_body, depth + 1, branch_key=(n.id, "break_body"))
             elif n.type == N_CALL:
-                self._branch(item, "成功", n.then, depth + 1)
-                self._branch(item, "失败", n.otherwise, depth + 1)
+                self._branch(item, "成功", n.then, depth + 1, branch_key=(n.id, "call_ok"))
+                c_suf, c_col = (
+                    self._fail_branch_suffix(n.on_fail, bool(n.otherwise))
+                    if n.fail_on_false
+                    else ("", None)
+                )
+                self._branch(item, "失败", n.otherwise, depth + 1, suffix=c_suf, color=c_col, branch_key=(n.id, "call_fail"))
             elif n.type == N_CHECK:
                 cases = n.ensure_check_cases()
                 for ci, c in enumerate(cases):
@@ -704,7 +763,7 @@ class NodeList(QTreeWidget):
                     elif c.hit_action == A_LONGPRESS:
                         act_tag = "·长按"
                     tag = f"{c.name}·等{want}{act_tag}"
-                    head = self._branch(item, tag, c.body, depth + 1)
+                    head = self._branch(item, tag, c.body, depth + 1, branch_key=(n.id, "case", ci))
                     # 情况分支支持拖拽换序 + 行内 `# 备注`
                     head.setFlags(head.flags() | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled)
                     head_text = head.text(0)
@@ -719,19 +778,48 @@ class NodeList(QTreeWidget):
                         label_color="" if configured else "#a8a8a8",
                     )
                     self.setItemWidget(head, 0, case_row)
-                self._branch(item, "超时", n.otherwise, depth + 1)
+                t_suf, t_col = (
+                    self._fail_branch_suffix(n.on_fail, bool(n.otherwise))
+                    if (not n.otherwise or n.fail_on_timeout)
+                    else ("", None)
+                )
+                self._branch(item, "超时", n.otherwise, depth + 1, suffix=t_suf, color=t_col, branch_key=(n.id, "timeout"))
 
-    def _branch(self, node_item, tag: str, nodes: list[Node], depth: int) -> QTreeWidgetItem:
+    @staticmethod
+    def _fail_branch_suffix(on_fail: str, has_nodes: bool) -> tuple[str, Optional[str]]:
+        """返回 (分支后缀文字, 醒目颜色或 None)，用于提示超时/失败分支会触发的后续行为。"""
+        if on_fail == "return_false":
+            return (" → 后返回失败" if has_nodes else " → 自动返回失败", "#e11d48")
+        if on_fail == "stop":
+            return (" → 后报错停止" if has_nodes else " → 报错停止", "#dc2626")
+        if on_fail == "skip":
+            return (" → 后跳过继续" if has_nodes else " → 跳过继续", None)
+        return ("", None)
+
+    def _branch(
+        self,
+        node_item,
+        tag: str,
+        nodes: list[Node],
+        depth: int,
+        *,
+        suffix: str = "",
+        color: Optional[str] = None,
+        branch_key: Optional[tuple] = None,
+    ) -> QTreeWidgetItem:
         """分支头是可选锚点：选中它，插入的节点就进这个列表。
 
         Qt 的 setData 会把 Python list 转换掉，取回来不是原对象，
         所以锚点注册在 self._anchors 里（用 item 作为键）。
         """
-        head = QTreeWidgetItem([f"▸ {tag}（{len(nodes)}）" if nodes else f"▸ {tag}（空）"])
+        count_txt = str(len(nodes)) if nodes else "空"
+        head = QTreeWidgetItem([f"▸ {tag}（{count_txt}{suffix}）"])
         head.setData(0, ROLE_ANCHOR, True)
+        if branch_key is not None:
+            head.setData(0, ROLE_BRANCH_KEY, branch_key)
         # 分支锚点可接收拖入，但本身不可拖动
         head.setFlags((head.flags() & ~Qt.ItemIsDragEnabled) | Qt.ItemIsDropEnabled)
-        head.setForeground(0, QColor("#7a7a7a"))
+        head.setForeground(0, QColor(color or "#7a7a7a"))
         node_item.addChild(head)
         self._anchors[id(head)] = nodes
         self._fill(head, nodes, depth)
@@ -784,7 +872,10 @@ class NodeList(QTreeWidget):
             return (f"🔁 循环直到条件{iv}（上限 {n.max_loops}，{len(n.body)}）"
                     f"  上限出口 {len(n.max_body)} / 跳出出口 {len(n.break_body)}")
         if n.type == N_READ:
-            return f"📝 读 {n.var or '?'}"
+            from ..core.recognize.ocr import format_rotate_label
+
+            rot = format_rotate_label(n.rotate)
+            return f"📝 读 {n.var or '?'}" + (f" ({rot})" if rot else "")
         if n.type == N_SET:
             rhs = n.value_expr.strip() if (n.value_expr or "").strip() else n.value
             if n.op == "pop" and not (n.value_expr or "").strip():

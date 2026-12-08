@@ -430,6 +430,9 @@ class MainWindow(QMainWindow):
 
         self.props = PropsPanel()
         self.props.set_flow_provider(self._get_var_scan_context)
+        self.props.set_frame_provider(
+            lambda: self.current_tab.screen.view._frame if self.current_tab is not None else None
+        )
         self.props.changed.connect(self._on_props_changed)
         self.props.item_selected.connect(self._sync_current_marks)
         self.props.pick_point_requested.connect(self._pick_point)
@@ -1508,6 +1511,7 @@ class MainWindow(QMainWindow):
         finally:
             g.close()
         tab.screen.view.set_frame(frame)
+        self.props.refresh_frame_preview()
         self.log(f"抓取全屏 {frame.width}x{frame.height}（原点 = {origin_desc}）")
 
     def _confirm_screen_change(self, title: str, message: str) -> bool:

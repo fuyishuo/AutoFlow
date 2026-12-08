@@ -19,7 +19,7 @@ import numpy as np  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from AutoFlow.core.capture import Frame  # noqa: E402
-from AutoFlow.core.recognize.evaluator import Evaluator  # noqa: E402
+from AutoFlow.core.recognize.evaluator import CondConfigError, Evaluator  # noqa: E402
 from AutoFlow.core.recognize.logic import (  # noqa: E402
     ExprError,
     collect_items,
@@ -191,10 +191,14 @@ cv = Condition(items=[v], expr="项V")
 check("var true", evr.evaluate(cv, frame, {"gems": 370}).ok)
 check("var false", not evr.evaluate(cv, frame, {"gems": 50}).ok)
 
-# 非法表达式
+# 非法表达式：属于语法硬错误，直接抛出 CondConfigError
 c7 = Condition(items=[a], expr="项1 and")
-r = evr.evaluate(c7, frame, {})
-check("bad expr -> False", not r.ok and "表达式错误" in r.detail, r.detail)
+bad_expr_raised = False
+try:
+    evr.evaluate(c7, frame, {})
+except CondConfigError as e:
+    bad_expr_raised = "语法错误" in str(e)
+check("bad expr -> CondConfigError", bad_expr_raised)
 
 # 空条件
 check("empty cond", not evr.evaluate(Condition(), frame, {}).ok)
@@ -234,7 +238,7 @@ cond = n.cond
 it_tpl = cond.add_item(C_TEMPLATE)
 it_tpl.template = "keep.png"
 it_col = cond.add_item(C_COLOR)
-cond.expr = "项1 or 项2"
+cond.expr = "项2 or 项3"
 tpl_name, col_name = it_tpl.name, it_col.name
 
 tab.nodes.set_flow(tab.nodes.flow)
@@ -246,7 +250,7 @@ check("rect wrote target item", len(cond.item(col_name).samples) == 5,
       f"n={len(cond.item(col_name).samples)}")
 check("tpl item untouched", cond.item(tpl_name).template == "keep.png",
       cond.item(tpl_name).template)
-check("expr untouched", cond.expr == "项1 or 项2", cond.expr)
+check("expr untouched", cond.expr == "项2 or 项3", cond.expr)
 check("item count stable", len(cond.items) == 3, str(len(cond.items)))
 
 # 框选写入模板类型的项
@@ -256,7 +260,7 @@ check("tpl written to target", cond.item(tpl_name).template not in ("", "keep.pn
       cond.item(tpl_name).template)
 check("tpl search set", bool(cond.item(tpl_name).search),
       str(cond.item(tpl_name).search))
-check("expr still same", cond.expr == "项1 or 项2")
+check("expr still same", cond.expr == "项2 or 项3")
 
 # 新模板能匹配
 r2 = Evaluator(ws.assets_dir).evaluate(cond, Frame(image=big, left=0, top=0), {})

@@ -43,6 +43,8 @@ OFFSCREEN_SUITES = [
     "_pythontest.py",
     "_multiselecttest.py",
     "_assettest.py",
+    "_ocrrotatetest.py",
+    "_errorlayertest.py",
 ]
 
 DESKTOP_SUITES = [

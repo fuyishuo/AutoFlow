@@ -20,6 +20,10 @@ from ...model.nodes import C_COLOR, C_TEMPLATE, C_VAR, CondItem, Condition
 from .checks import ColorCheck, Result, SamplePoint, TemplateCheck
 from .logic import ExprError, parse
 
+
+class CondConfigError(RuntimeError):
+    """条件配置或语法错误（模板图缺失、条件表达式语法错、变量表达式错等），属于硬错误。"""
+
 _VAR_REL_TOL = 1e-9
 _VAR_ABS_TOL = 1e-9
 
@@ -68,7 +72,7 @@ class Evaluator:
         def lookup(name: str) -> bool:
             it = table.get(name)
             if it is None:
-                return False
+                raise CondConfigError(f"条件表达式引用了不存在的项：{name}")
             r = self.evaluate_item(
                 it, frame, variables, globals_vars=globals_vars, builtin_env=b_env
             )
@@ -79,7 +83,7 @@ class Evaluator:
         try:
             tree = parse(expr_text)
         except ExprError as e:
-            return Result(False, detail=f"表达式错误：{e}")
+            raise CondConfigError(f"条件表达式语法错误（{expr_text}）：{e}") from None
 
         ok, detail = tree.eval(lookup)
 
@@ -133,9 +137,12 @@ class Evaluator:
             return check.evaluate(frame)
 
         if it.kind == C_TEMPLATE:
-            img = self._template(it.template)
+            tpl_name = (it.template or "").strip()
+            if not tpl_name:
+                raise CondConfigError(f"{it.name} 未设置模板图")
+            img = self._template(tpl_name)
             if img is None:
-                return Result(False, detail=f"模板缺失：{it.template}")
+                raise CondConfigError(f"{it.name} 模板图不存在或无法读取：{tpl_name}")
             check = TemplateCheck(
                 image=img,
                 search=tuple(it.search) if it.search else None,
@@ -146,7 +153,7 @@ class Evaluator:
         if it.kind == C_VAR:
             lhs_expr = (it.var or "").strip()
             if not lhs_expr:
-                return Result(False, detail="变量名未设置")
+                raise CondConfigError(f"{it.name} 变量名未设置")
             b_env = builtin_env if builtin_env is not None else build_builtin_env(frame=frame)
             env = merge_eval_env(variables, b_env)
             g_env = globals_vars if globals_vars is not None else {}
@@ -159,7 +166,7 @@ class Evaluator:
                     return Result(False, detail=f"全局变量未定义：{missing}")
                 return Result(False, detail=f"变量未定义：{missing}")
             except Exception as e:
-                return Result(False, detail=f"变量表达式错误（{lhs_expr}）：{e}")
+                raise CondConfigError(f"{it.name} 变量表达式错误（{lhs_expr}）：{e}") from None
 
             rhs_expr = (it.value_expr or "").strip()
             if rhs_expr:
@@ -171,14 +178,14 @@ class Evaluator:
                         return Result(False, detail=f"全局变量未定义：{missing}")
                     return Result(False, detail=f"变量未定义：{missing}")
                 except Exception as e:
-                    return Result(False, detail=f"比较值表达式错误（{rhs_expr}）：{e}")
+                    raise CondConfigError(f"{it.name} 比较值表达式错误（{rhs_expr}）：{e}") from None
             else:
                 right_val = it.value
 
             try:
                 ok = compare_values(left_val, it.op, right_val)
             except Exception as e:
-                return Result(False, detail=f"比较错误（{left_val!r} {it.op} {right_val!r}）：{e}")
+                raise CondConfigError(f"{it.name} 比较错误（{left_val!r} {it.op} {right_val!r}）：{e}") from None
 
             return Result(
                 ok,

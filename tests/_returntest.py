@@ -17,12 +17,13 @@ ensure_dpi_aware()
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from AutoFlow.core.engine import Engine, FlowReturn, RunError, _Ctx  # noqa: E402
+from AutoFlow.core.engine import Engine, FlowReturn, RunError, StepFailed, _Ctx  # noqa: E402
 from AutoFlow.model.nodes import (  # noqa: E402
     FlowFile,
     N_ACTION,
     N_CALL,
     N_LOOP,
+    N_PYTHON,
     N_RETURN,
     N_SET,
     Node,
@@ -62,9 +63,9 @@ with tempfile.TemporaryDirectory() as td:
         Node(type=N_SET, var="g.step", op="=", value=3),
     ]))
 
-    # 子流 4：节点执行报错 + on_fail="return_false" -> 转为返回失败
+    # 子流 4：业务失败（Python 主动 fail）+ on_fail="return_false" -> 转为返回失败
     ws.write_flow(ws.root / "sub_err_to_fail.flow", FlowFile(name="sub_err_to_fail", nodes=[
-        Node(type=N_ACTION, action="click", point=None, on_fail="return_false"),
+        Node(type=N_PYTHON, code="fail('界面未就绪')", note="检查状态", on_fail="return_false"),
         Node(type=N_SET, var="g.step", op="=", value=999),
     ]))
 
@@ -127,16 +128,16 @@ with tempfile.TemporaryDirectory() as td:
     check("on_fail=return_false runs otherwise", ctx.variables.get("caught") == 1.0)
     check("on_fail=return_false skips rest of subflow", "step" not in ctx.globals)
 
-    # 5) fail_on_false=True + on_fail="stop" -> 抛 RunError
+    # 5) fail_on_false=True + on_fail="stop" -> 抛 StepFailed
     ctx = _Ctx(win=None)
     raised = False
     try:
         eng._run_nodes([
             Node(type=N_CALL, ref="sub_fail.flow", fail_on_false=True, on_fail="stop")
         ], ctx, 0)
-    except RunError:
+    except StepFailed:
         raised = True
-    check("fail_on_false + stop raises RunError", raised)
+    check("fail_on_false + stop raises StepFailed", raised)
 
     # 6) fail_on_false=True + on_fail="return_false" -> 向上级联返回失败
     ctx = _Ctx(win=None)

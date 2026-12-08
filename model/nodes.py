@@ -435,6 +435,7 @@ class Node:
     # read / set
     var: str = ""
     region: Optional[list[int]] = None     # OCR 区域 [x,y,w,h]
+    rotate: int = 0                        # OCR 旋转角度（-180~180，正=顺时针，负=逆时针）
     op: str = "="
     value: float = 0.0
     value_expr: str = ""       # Python 表达式（为空时回退使用旧字段 value）
@@ -548,6 +549,8 @@ class Node:
                 d["iterable_expr"] = self.iterable_expr
         elif self.type == N_READ:
             d.update(var=self.var, region=self.region)
+            if self.rotate:
+                d["rotate"] = int(self.rotate)
         elif self.type == N_SET:
             d.update(var=self.var, op=self.op, value=self.value)
             if self.value_expr:
@@ -621,6 +624,26 @@ class Node:
         elif n.type == N_READ:
             n.var = d.get("var", "")
             n.region = d.get("region")
+            raw_rot = d.get("rotate", 0)
+            if isinstance(raw_rot, str):
+                _rot_map = {"none": 0, "": 0, "ccw90": -90, "cw90": 90, "180": 180}
+                s_rot = raw_rot.strip().lower()
+                if s_rot in _rot_map:
+                    n.rotate = _rot_map[s_rot]
+                else:
+                    try:
+                        n.rotate = int(round(float(s_rot)))
+                    except ValueError:
+                        n.rotate = 0
+            else:
+                try:
+                    n.rotate = int(round(float(raw_rot)))
+                except (TypeError, ValueError):
+                    n.rotate = 0
+            # 规范到 [-180, 180]
+            n.rotate = ((n.rotate + 180) % 360) - 180
+            if n.rotate == -180:
+                n.rotate = 180
         elif n.type == N_SET:
             n.var = d.get("var", "")
             n.op = d.get("op", "=")
