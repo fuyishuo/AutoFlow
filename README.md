@@ -1,4 +1,5 @@
 # AutoFlow
+<img width="1917" height="1048" alt="image" src="https://github.com/user-attachments/assets/c976737f-b791-4658-ab5b-634271f646e9" />
 
 基于 PySide6 开发的 **Windows 桌面可视化自动化流程制作器**：仿 Obsidian 层级文件树 + 积木式彩色嵌套节点编辑器 + 内嵌 Python 代码块，可视化搭建流程并直接运行。
 
